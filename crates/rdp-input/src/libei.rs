@@ -60,6 +60,12 @@ impl LockState {
     }
 }
 
+/// Convert a keymap code (XKB keycode = evdev + 8) to the evdev keycode
+/// the ei protocol expects. Stock cosmic-comp adds the XKB offset itself.
+fn xkb_to_ei(xkb: u16) -> u32 {
+    u32::from(xkb) - 8
+}
+
 /// Linux input event codes for mouse buttons.
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -109,15 +115,18 @@ impl DeviceData {
 /// libei wire protocol.
 pub struct EiInput {
     context: ei::Context,
-    device: ei::Device,
-    keyboard: Option<ei::Keyboard>,
-    pointer: Option<ei::Pointer>,
-    pointer_abs: Option<ei::PointerAbsolute>,
-    button: Option<ei::Button>,
-    scroll: Option<ei::Scroll>,
+    /// All devices offered by the EIS server. Stock cosmic-comp exposes
+    /// keyboard and pointers as separate devices, so each interface below
+    /// carries the index of the device it belongs to.
+    devices: Vec<ei::Device>,
+    keyboard: Option<(ei::Keyboard, usize)>,
+    pointer: Option<(ei::Pointer, usize)>,
+    pointer_abs: Option<(ei::PointerAbsolute, usize)>,
+    button: Option<(ei::Button, usize)>,
+    scroll: Option<(ei::Scroll, usize)>,
     serial: u32,
     sequence: u32,
-    emulating: bool,
+    emulating: Vec<bool>,
     /// Shadow state for lock key indicators, updated on every injected
     /// key press and compared against `Synchronize` events.
     lock_state: LockState,
@@ -147,20 +156,20 @@ impl EiInput {
             .map_or(0, |d| d.as_micros() as u64)
     }
 
-    /// Ensure we are in emulating mode before sending events.
-    fn ensure_emulating(&mut self) {
-        if !self.emulating {
-            self.device.start_emulating(self.serial, self.sequence);
+    /// Ensure device `dev` is in emulating mode before sending events.
+    fn ensure_emulating(&mut self, dev: usize) {
+        if !self.emulating[dev] {
+            self.devices[dev].start_emulating(self.serial, self.sequence);
             self.sequence += 1;
-            self.emulating = true;
+            self.emulating[dev] = true;
             let _ = self.context.flush();
         }
     }
 
-    /// Send a frame event and flush the context.
-    fn frame_and_flush(&self) {
+    /// Send a frame event on device `dev` and flush the context.
+    fn frame_and_flush(&self, dev: usize) {
         let ts = Self::timestamp_us();
-        self.device.frame(self.serial, ts);
+        self.devices[dev].frame(self.serial, ts);
         let _ = self.context.flush();
     }
 
@@ -169,22 +178,19 @@ impl EiInput {
     /// Converts the RDP XT scancode to an evdev keycode and sends a press event.
     /// Also updates the shadow lock key state when a lock key is pressed.
     pub fn key_press(&mut self, code: u8, extended: bool) {
-        if self.keyboard.is_none() {
+        let Some((keyboard, dev)) = self.keyboard.clone() else {
             tracing::debug!("No keyboard capability, ignoring key press");
             return;
-        }
+        };
         let Some(evdev) = rdp_scancode_to_evdev(code, extended) else {
             tracing::warn!(code, extended, "Unmapped RDP scancode (press)");
             return;
         };
         tracing::trace!(code, extended, evdev, "Key press");
-        self.ensure_emulating();
-        // keymap returns XKB keycodes which ei protocol expects directly
-        if let Some(ref keyboard) = self.keyboard {
-            keyboard.key(u32::from(evdev), ei::keyboard::KeyState::Press);
-        }
+        self.ensure_emulating(dev);
+        keyboard.key(xkb_to_ei(evdev), ei::keyboard::KeyState::Press);
         self.lock_state.toggle_on_press(evdev);
-        self.frame_and_flush();
+        self.frame_and_flush(dev);
     }
 
     /// Synchronize lock key state with the RDP client.
@@ -218,133 +224,119 @@ impl EiInput {
 
     /// Toggle a lock key by injecting press + release with separate frames.
     fn toggle_lock_key(&mut self, evdev: u16) {
-        if self.keyboard.is_none() {
+        let Some((keyboard, dev)) = self.keyboard.clone() else {
             return;
-        }
-        self.ensure_emulating();
-        let xkb = u32::from(evdev);
+        };
+        self.ensure_emulating(dev);
+        let key = xkb_to_ei(evdev);
 
         // Press
-        if let Some(ref keyboard) = self.keyboard {
-            keyboard.key(xkb, ei::keyboard::KeyState::Press);
-        }
-        self.frame_and_flush();
+        keyboard.key(key, ei::keyboard::KeyState::Press);
+        self.frame_and_flush(dev);
 
         // Release
-        if let Some(ref keyboard) = self.keyboard {
-            keyboard.key(xkb, ei::keyboard::KeyState::Released);
-        }
+        keyboard.key(key, ei::keyboard::KeyState::Released);
         self.lock_state.toggle_on_press(evdev);
-        self.frame_and_flush();
+        self.frame_and_flush(dev);
     }
 
     /// Inject a keyboard key release.
     ///
     /// Converts the RDP XT scancode to an evdev keycode and sends a release event.
     pub fn key_release(&mut self, code: u8, extended: bool) {
-        if self.keyboard.is_none() {
+        let Some((keyboard, dev)) = self.keyboard.clone() else {
             tracing::debug!("No keyboard capability, ignoring key release");
             return;
-        }
+        };
         let Some(evdev) = rdp_scancode_to_evdev(code, extended) else {
             tracing::warn!(code, extended, "Unmapped RDP scancode (release)");
             return;
         };
         tracing::trace!(code, extended, evdev, "Key release");
-        self.ensure_emulating();
-        if let Some(ref keyboard) = self.keyboard {
-            keyboard.key(u32::from(evdev), ei::keyboard::KeyState::Released);
-        }
-        self.frame_and_flush();
+        self.ensure_emulating(dev);
+        keyboard.key(xkb_to_ei(evdev), ei::keyboard::KeyState::Released);
+        self.frame_and_flush(dev);
     }
 
     /// Move the mouse to absolute coordinates.
     ///
     /// Coordinates are in desktop pixels as reported by the RDP client.
     pub fn mouse_move(&mut self, x: u16, y: u16) {
-        if self.pointer_abs.is_none() {
+        let Some((pointer_abs, dev)) = self.pointer_abs.clone() else {
             tracing::debug!("No absolute pointer capability, ignoring mouse move");
             return;
-        }
-        self.ensure_emulating();
-        if let Some(ref pointer_abs) = self.pointer_abs {
-            pointer_abs.motion_absolute(f32::from(x), f32::from(y));
-        }
-        self.frame_and_flush();
+        };
+        self.ensure_emulating(dev);
+        pointer_abs.motion_absolute(f32::from(x), f32::from(y));
+        self.frame_and_flush(dev);
     }
 
     /// Move the mouse by a relative offset.
     pub fn mouse_rel_move(&mut self, x: i32, y: i32) {
-        if self.pointer.is_none() {
+        let Some((pointer, dev)) = self.pointer.clone() else {
             tracing::debug!("No relative pointer capability, ignoring rel move");
             return;
-        }
-        self.ensure_emulating();
-        if let Some(ref pointer) = self.pointer {
-            #[allow(clippy::cast_precision_loss)]
-            pointer.motion_relative(x as f32, y as f32);
-        }
-        self.frame_and_flush();
+        };
+        self.ensure_emulating(dev);
+        #[allow(clippy::cast_precision_loss)]
+        pointer.motion_relative(x as f32, y as f32);
+        self.frame_and_flush(dev);
     }
 
     /// Press or release a mouse button.
     pub fn mouse_button(&mut self, btn: MouseButton, pressed: bool) {
-        if self.button.is_none() {
+        let Some((button, dev)) = self.button.clone() else {
             tracing::debug!("No button capability, ignoring mouse button");
             return;
-        }
+        };
         let state = if pressed {
             ei::button::ButtonState::Press
         } else {
             ei::button::ButtonState::Released
         };
-        self.ensure_emulating();
-        if let Some(ref button) = self.button {
-            button.button(btn.to_linux_code(), state);
-        }
-        self.frame_and_flush();
+        self.ensure_emulating(dev);
+        button.button(btn.to_linux_code(), state);
+        self.frame_and_flush(dev);
     }
 
     /// Scroll vertically.
     ///
     /// Positive values scroll down, negative scroll up (matching RDP convention).
     pub fn scroll_vertical(&mut self, value: i32) {
-        if self.scroll.is_none() {
+        let Some((scroll, dev)) = self.scroll.clone() else {
             tracing::debug!("No scroll capability, ignoring vertical scroll");
             return;
-        }
-        self.ensure_emulating();
-        if let Some(ref scroll) = self.scroll {
-            #[allow(clippy::cast_precision_loss)]
-            scroll.scroll(0.0, value as f32);
-        }
-        self.frame_and_flush();
+        };
+        self.ensure_emulating(dev);
+        #[allow(clippy::cast_precision_loss)]
+        scroll.scroll(0.0, value as f32);
+        self.frame_and_flush(dev);
     }
 
     /// Scroll with explicit x/y amounts.
     pub fn scroll(&mut self, x: i32, y: i32) {
-        if self.scroll.is_none() {
+        let Some((scroll, dev)) = self.scroll.clone() else {
             tracing::debug!("No scroll capability, ignoring scroll");
             return;
-        }
+        };
         if x == 0 && y == 0 {
             return;
         }
-        self.ensure_emulating();
-        if let Some(ref scroll) = self.scroll {
-            #[allow(clippy::cast_precision_loss)]
-            scroll.scroll(x as f32, y as f32);
-        }
-        self.frame_and_flush();
+        self.ensure_emulating(dev);
+        #[allow(clippy::cast_precision_loss)]
+        scroll.scroll(x as f32, y as f32);
+        self.frame_and_flush(dev);
     }
 }
 
 impl Drop for EiInput {
     fn drop(&mut self) {
-        if self.emulating {
-            self.device.stop_emulating(self.serial);
-            let _ = self.context.flush();
+        for (device, emulating) in self.devices.iter().zip(&self.emulating) {
+            if *emulating {
+                device.stop_emulating(self.serial);
+            }
         }
+        let _ = self.context.flush();
     }
 }
 
@@ -436,9 +428,8 @@ fn discover_devices(context: ei::Context, mut serial: u32) -> Result<EiInput, In
     // Track seats and their capabilities. We use the Seat object directly
     // as the key since the inner id field is private.
     let mut seats: HashMap<ei::Seat, HashMap<String, u64>> = HashMap::new();
-    let mut device_data: Option<DeviceData> = None;
-    let mut found_device: Option<ei::Device> = None;
-    let mut resumed = false;
+    // Every device offered, with its interfaces and whether it has resumed.
+    let mut found: Vec<(ei::Device, DeviceData, bool)> = Vec::new();
 
     // Process events in a tight loop with a short timeout.
     // The EIS server sends the seat/device info immediately after handshake.
@@ -518,25 +509,22 @@ fn discover_devices(context: ei::Context, mut serial: u32) -> Result<EiInput, In
                         }
                     }
                     ei::seat::Event::Device { device } => {
-                        if found_device.is_none() {
-                            found_device = Some(device);
-                            device_data = Some(DeviceData::default());
-                        }
+                        found.push((device, DeviceData::default(), false));
                     }
                     _ => {}
                 },
                 ei::Event::Device(device, dev_event) => {
-                    if found_device.as_ref().is_some_and(|d| *d == device) {
+                    if let Some((_, data, resumed)) =
+                        found.iter_mut().find(|(d, _, _)| *d == device)
+                    {
                         match dev_event {
                             ei::device::Event::Interface { object } => {
-                                if let Some(ref mut data) = device_data {
-                                    data.interfaces
-                                        .insert(object.interface().to_string(), object);
-                                }
+                                data.interfaces
+                                    .insert(object.interface().to_string(), object);
                             }
                             ei::device::Event::Resumed { serial: s } => {
                                 serial = s;
-                                resumed = true;
+                                *resumed = true;
                             }
                             _ => {}
                         }
@@ -548,8 +536,10 @@ fn discover_devices(context: ei::Context, mut serial: u32) -> Result<EiInput, In
 
         let _ = context.flush();
 
-        if found_device.is_some() && resumed {
-            tracing::debug!(iteration, "Device discovery complete");
+        // Devices arrive one after another, so wait for a quiet poll
+        // before deciding we have seen them all.
+        if !got_events && !found.is_empty() && found.iter().all(|(_, _, r)| *r) {
+            tracing::debug!(iteration, devices = found.len(), "Device discovery complete");
             break;
         }
 
@@ -558,25 +548,33 @@ fn discover_devices(context: ei::Context, mut serial: u32) -> Result<EiInput, In
             tracing::debug!(
                 iteration,
                 seats = seats.len(),
-                has_device = found_device.is_some(),
-                resumed,
+                devices = found.len(),
                 "Device discovery progress"
             );
         }
     }
 
-    let device = found_device
-        .ok_or_else(|| InputError::Init("no input device found".to_string()))?;
+    // Use only resumed devices; the server may not accept events on others.
+    found.retain(|(_, _, resumed)| *resumed);
+    if found.is_empty() {
+        return Err(InputError::Init("no input device found".to_string()));
+    }
 
-    let data = device_data.unwrap_or_default();
-
-    let keyboard = data.interface::<ei::Keyboard>();
-    let pointer = data.interface::<ei::Pointer>();
-    let pointer_abs = data.interface::<ei::PointerAbsolute>();
-    let button = data.interface::<ei::Button>();
-    let scroll = data.interface::<ei::Scroll>();
+    // Pick the first device providing each interface.
+    fn pick<T: reis::Interface>(found: &[(ei::Device, DeviceData, bool)]) -> Option<(T, usize)> {
+        found
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, data, _))| data.interface::<T>().map(|t| (t, i)))
+    }
+    let keyboard = pick::<ei::Keyboard>(&found);
+    let pointer = pick::<ei::Pointer>(&found);
+    let pointer_abs = pick::<ei::PointerAbsolute>(&found);
+    let button = pick::<ei::Button>(&found);
+    let scroll = pick::<ei::Scroll>(&found);
 
     tracing::info!(
+        devices = found.len(),
         keyboard = keyboard.is_some(),
         pointer = pointer.is_some(),
         pointer_abs = pointer_abs.is_some(),
@@ -585,9 +583,11 @@ fn discover_devices(context: ei::Context, mut serial: u32) -> Result<EiInput, In
         "ei device capabilities"
     );
 
+    let devices: Vec<ei::Device> = found.into_iter().map(|(d, _, _)| d).collect();
     Ok(EiInput {
         context,
-        device,
+        emulating: vec![false; devices.len()],
+        devices,
         keyboard,
         pointer,
         pointer_abs,
@@ -595,7 +595,6 @@ fn discover_devices(context: ei::Context, mut serial: u32) -> Result<EiInput, In
         scroll,
         serial,
         sequence: 0,
-        emulating: false,
         lock_state: LockState::default(),
     })
 }
