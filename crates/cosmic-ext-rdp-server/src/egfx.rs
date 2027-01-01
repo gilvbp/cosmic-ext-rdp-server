@@ -21,38 +21,36 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironrdp_core::encode_vec;
-use ironrdp_dvc::DvcMessage;
+use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_server::{
     EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent,
     ServerEventSender,
 };
-use ironrdp_svc::SvcMessage;
+use ironrdp_svc::{ChannelFlags, SvcMessage};
 use tokio::sync::mpsc;
 
 /// H.264 quantization parameter for EGFX AVC420 regions.
 /// Lower = better quality (18-23 is typical for RDP).
 const EGFX_QP: u8 = 22;
 
-/// Convert `Vec<DvcMessage>` (from `drain_output()`) to `Vec<SvcMessage>`
-/// for use with `EgfxServerMessage::SendMessages`.
-///
-/// `DvcMessage = Box<dyn DvcEncode>` and `SvcMessage` wraps `Box<dyn SvcEncode>`.
-/// Both trait bounds are `Encode + Send`, but they are separate traits, so we
-/// encode to bytes and wrap as `Vec<u8>` which implements `SvcEncode`.
-fn dvc_to_svc_messages(dvc_messages: Vec<DvcMessage>) -> Vec<SvcMessage> {
-    dvc_messages
-        .into_iter()
-        .filter_map(|msg: DvcMessage| match encode_vec(msg.as_ref()) {
-            Ok(bytes) => Some(SvcMessage::from(bytes)),
-            Err(e) => {
-                tracing::error!(?e, "EGFX: failed to encode DVC message to SVC");
-                None
-            }
-        })
-        .collect()
+/// ServerEvent::Egfx writes directly to the static DRDYNVC channel. Add the
+/// negotiated dynamic channel ID and split large video messages just as
+/// IronRDP does for responses returned by the bridge's process() method.
+fn drain_channel(server: &mut GraphicsPipelineServer) -> Option<Vec<SvcMessage>> {
+    let channel_id = server.channel_id()?;
+    match encode_dvc_messages(
+        channel_id,
+        server.drain_output(),
+        ChannelFlags::SHOW_PROTOCOL,
+    ) {
+        Ok(messages) => Some(messages),
+        Err(e) => {
+            tracing::error!(channel_id, ?e, "EGFX: failed to frame dynamic channel data");
+            None
+        }
+    }
 }
 
 /// Maximum number of unacknowledged EGFX frames before we start dropping.
@@ -230,7 +228,9 @@ impl EgfxController {
             return false;
         };
 
-        let messages = dvc_to_svc_messages(server.drain_output());
+        let Some(messages) = drain_channel(&mut server) else {
+            return false;
+        };
 
         pending.fetch_add(1, Ordering::Relaxed);
         drop(server);
@@ -281,7 +281,9 @@ impl EgfxController {
             tracing::error!(width, height, "EGFX: failed to create surface after resize");
         }
 
-        let messages = dvc_to_svc_messages(server.drain_output());
+        let Some(messages) = drain_channel(&mut server) else {
+            return;
+        };
 
         drop(server);
 
@@ -369,7 +371,9 @@ pub fn create_egfx() -> (CosmicGfxFactory, EgfxController) {
 mod tests {
     use super::*;
 
+    use ironrdp_core::{decode, encode_vec};
     use ironrdp_dvc::DvcProcessor;
+    use ironrdp_dvc::pdu::{DrdynvcDataPdu, DrdynvcServerPdu};
     use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, GfxPdu};
 
     fn negotiate(bridge: &mut GfxDvcBridge, cap: CapabilitySet) {
@@ -411,6 +415,41 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(ServerEvent::Egfx(_))));
         bridge.close(1);
         assert!(!controller.can_send_avc420());
+    }
+
+    #[test]
+    fn first_frame_and_resize_are_framed_on_the_negotiated_channel() {
+        let (mut factory, controller) = create_egfx();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        factory.set_sender(tx);
+        let (mut bridge, _) = factory.build_server_with_handle().unwrap();
+        negotiate(
+            &mut bridge,
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED,
+            },
+        );
+        let mut sample = vec![0, 0, 1, 0x65];
+        sample.extend((0..5000u32).flat_map(u32::to_le_bytes));
+        assert!(controller.send_frame(&sample, 640, 480, 0));
+        controller.resize(800, 600);
+        let mut split = false;
+        for _ in 0..2 {
+            let Ok(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages })) = rx.try_recv()
+            else {
+                panic!("missing graphics messages")
+            };
+            assert!(!messages.is_empty());
+            for message in messages {
+                let raw = message.encode_unframed_pdu().unwrap();
+                let DrdynvcServerPdu::Data(data) = decode(&raw).unwrap() else {
+                    panic!("missing DRDYNVC data header")
+                };
+                assert_eq!(data.channel_id(), 1);
+                split |= matches!(data, DrdynvcDataPdu::DataFirst(_));
+            }
+        }
+        assert!(split, "large frames need DRDYNVC fragmentation");
     }
 
     #[test]
