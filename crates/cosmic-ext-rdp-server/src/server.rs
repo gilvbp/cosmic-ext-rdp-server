@@ -339,14 +339,6 @@ impl RdpServerDisplay for LiveDisplay {
         // request_layout() while LiveDisplayUpdates gets its own handle.
         let egfx = self.egfx.clone();
 
-        // Reset EGFX state so the new connection starts with a fresh
-        // capability handshake. Without this, stale `ready` / `supports_avc420`
-        // flags from a previous connection cause H.264 to be sent without a
-        // valid DVC channel.
-        if let Some(ref egfx) = egfx {
-            egfx.reset();
-        }
-
         tracing::info!("Display channels acquired for new connection");
 
         Ok(Box::new(LiveDisplayUpdates {
@@ -390,7 +382,7 @@ impl RdpServerDisplay for LiveDisplay {
         // DisplayUpdate::Resize to avoid ironrdp-server 0.10's broken
         // deactivation-reactivation sequence.
         if let Some(ref egfx) = self.egfx
-            && egfx.is_ready()
+            && egfx.can_send_avc420()
         {
             tracing::info!(
                 width, height,
@@ -553,7 +545,7 @@ fn try_send_egfx_frame(
         return false;
     };
 
-    if !egfx.is_ready() || !egfx.supports_avc420() {
+    if !egfx.can_send_avc420() {
         return false;
     }
 

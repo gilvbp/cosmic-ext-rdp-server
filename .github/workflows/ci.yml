@@ -35,8 +35,7 @@ jobs:
             libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             libwayland-dev libxkbcommon-dev libssl-dev libfontconfig-dev libudev-dev \
-            libdbus-1-dev libpam0g-dev libglib2.0-bin dbus-daemon desktop-file-utils \
-            freerdp3-x11 xvfb xauth python3-pil
+            libdbus-1-dev libpam0g-dev libglib2.0-bin dbus-daemon desktop-file-utils
           rustup toolchain install stable --profile minimal --no-self-update
       - uses: actions/cache@v5
         with:
@@ -53,9 +52,11 @@ jobs:
       - run: cargo test --locked --workspace
       - run: target/debug/cosmic-ext-rdp-server --check-encoder software
       - name: Verify NLA, FreeRDP color output, D-Bus reload and stop on loopback
-        run: timeout 60s scripts/test-session.sh
-        env:
-          TEST_FREERDP: '1'
+        run: |
+          docker build -t cosmic-rdp-test - < .github/rdp-test.Dockerfile
+          docker run --rm --network none \
+            -v "$PWD/target/debug/cosmic-ext-rdp-server:/rdp-server:ro" \
+            -v "$PWD/scripts/test-session.sh:/test-session.sh:ro" cosmic-rdp-test
 
   settings:
     name: COSMIC Settings companion

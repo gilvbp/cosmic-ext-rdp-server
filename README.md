@@ -64,7 +64,7 @@ target/debug/cosmic-ext-rdp-server --check-encoder software
 ./scripts/build-settings.sh --check
 ```
 
-The session test runs under a private D-Bus session on loopback. Set `TEST_FREERDP=1` on an Ubuntu CI runner with FreeRDP 3, Xvfb, xauth and Pillow to check the decoded colors. The companion build verifies the CLI command and embedded translation. A real COSMIC session is needed to test screen selection and remote input. An NVIDIA GPU with a working driver is needed to validate NVENC.
+The session test runs under a private D-Bus session on loopback. Set `TEST_FREERDP=1` with an AVC420-capable FreeRDP 3, Xvfb, xauth and Pillow to check the decoded colors. CI runs this test in a [Debian container](.github/rdp-test.Dockerfile) with external networking disabled. The companion build verifies the CLI command and embedded translation. A real COSMIC session is needed to test screen selection and remote input. An NVIDIA GPU with a working driver is needed to validate NVENC.
 
 ## Credits and license
 

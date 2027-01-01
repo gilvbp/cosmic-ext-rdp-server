@@ -45,13 +45,11 @@ const EGFX_QP: u8 = 22;
 fn dvc_to_svc_messages(dvc_messages: Vec<DvcMessage>) -> Vec<SvcMessage> {
     dvc_messages
         .into_iter()
-        .filter_map(|msg: DvcMessage| {
-            match encode_vec(msg.as_ref()) {
-                Ok(bytes) => Some(SvcMessage::from(bytes)),
-                Err(e) => {
-                    tracing::error!(?e, "EGFX: failed to encode DVC message to SVC");
-                    None
-                }
+        .filter_map(|msg: DvcMessage| match encode_vec(msg.as_ref()) {
+            Ok(bytes) => Some(SvcMessage::from(bytes)),
+            Err(e) => {
+                tracing::error!(?e, "EGFX: failed to encode DVC message to SVC");
+                None
             }
         })
         .collect()
@@ -67,11 +65,7 @@ const MAX_PENDING_FRAMES: u32 = 10;
 struct EgfxInner {
     /// Shared handle to the `GraphicsPipelineServer` (same one inside `GfxDvcBridge`).
     server_handle: Option<GfxServerHandle>,
-    ready: bool,
     surface_id: Option<u16>,
-    supports_avc420: bool,
-    width: u16,
-    height: u16,
     event_tx: Option<mpsc::UnboundedSender<ServerEvent>>,
     /// Set `true` after `resize()` so the encoder forces an IDR keyframe
     /// on the next frame, ensuring the client can decode immediately.
@@ -95,13 +89,11 @@ fn lock_shared(shared: &SharedEgfx) -> std::sync::MutexGuard<'_, EgfxInner> {
 
 // --------------- GFX Handler (capability callbacks) ---------------
 
-/// Handler that detects EGFX readiness and auto-creates surfaces.
-///
-/// When the client's `CapabilitiesAdvertise` is processed and the server
-/// transitions to ready, this handler creates a surface at the current
-/// display dimensions and maps it to output origin (0, 0).
+/// IronRDP calls these methods while the bridge holds the server mutex.
+/// Callbacks must never lock the server again or acquire the controller lock.
+/// Only the acknowledgement counter is shared with the frame sender.
 struct CosmicGfxHandler {
-    shared: SharedEgfx,
+    pending_frames: Arc<AtomicU32>,
 }
 
 impl GraphicsPipelineHandler for CosmicGfxHandler {
@@ -111,60 +103,17 @@ impl GraphicsPipelineHandler for CosmicGfxHandler {
 
     fn on_ready(&mut self, negotiated: &CapabilitySet) {
         tracing::info!(?negotiated, "EGFX: channel ready");
-        let mut inner = lock_shared(&self.shared);
-        inner.ready = true;
-        inner.supports_avc420 = true; // V8_1 with AVC420 was negotiated if ready
-
-        // Auto-create surface on readiness if we have the server handle.
-        if inner.surface_id.is_none()
-            && let Some(handle) = inner.server_handle.clone()
-        {
-            let width = inner.width;
-            let height = inner.height;
-            let mut server = handle.lock().expect("GfxServerHandle mutex poisoned");
-
-            if let Some(surface_id) = server.create_surface(width, height) {
-                server.map_surface_to_output(surface_id, 0, 0);
-                inner.surface_id = Some(surface_id);
-                tracing::info!(surface_id, width, height, "EGFX: auto-created surface");
-
-                // Drain the CreateSurface + MapSurface PDUs and send them.
-                let messages = dvc_to_svc_messages(server.drain_output());
-                drop(server);
-                Self::send_messages(&inner, messages);
-            } else {
-                tracing::error!(
-                    width, height,
-                    "EGFX: failed to create surface, H.264 delivery disabled"
-                );
-            }
-        }
     }
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32) {
         tracing::trace!(frame_id, queue_depth, "EGFX: frame acknowledged");
-        let inner = lock_shared(&self.shared);
-        // Saturating subtract: counter may drift slightly if acks arrive for
-        // frames sent before the last reset.
-        // Rust 1.90 does not have the new try_update name.
+        // Tolerate late acknowledgements after a reset. Rust 1.90 still uses fetch_update.
         #[allow(deprecated)]
-        inner.pending_frames.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            Some(n.saturating_sub(1))
-        }).ok();
-    }
-}
-
-impl CosmicGfxHandler {
-    /// Send drained messages via the server event channel.
-    fn send_messages(inner: &EgfxInner, messages: Vec<SvcMessage>) {
-        if messages.is_empty() {
-            return;
-        }
-        if let Some(ref event_tx) = inner.event_tx {
-            let _ = event_tx.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
-                messages,
-            }));
-        }
+        let _ = self
+            .pending_frames
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
     }
 }
 
@@ -182,24 +131,6 @@ pub struct EgfxController {
 }
 
 impl EgfxController {
-    /// Reset EGFX state for a new RDP connection.
-    ///
-    /// Upstream's `GfxDvcBridge` handles DVC lifecycle, but we need to
-    /// reset our own tracking state (ready flag, surface ID, etc.)
-    /// when a new client connects.
-    pub fn reset(&self) {
-        let mut inner = lock_shared(&self.shared);
-        inner.ready = false;
-        inner.surface_id = None;
-        inner.supports_avc420 = false;
-        inner.needs_keyframe = false;
-        inner.pending_frames.store(0, Ordering::Relaxed);
-        // The GraphicsPipelineServer is recreated by the factory for each
-        // connection (via build_server_with_handle), so we just clear our handle.
-        inner.server_handle = None;
-        tracing::debug!("EGFX: state reset for new connection");
-    }
-
     /// Take and clear the `needs_keyframe` flag.
     ///
     /// Returns `true` if a keyframe should be forced (e.g. after resize),
@@ -210,16 +141,14 @@ impl EgfxController {
         std::mem::take(&mut inner.needs_keyframe)
     }
 
-    /// Whether the EGFX channel is ready to accept H.264 frames.
+    /// Read the actual capabilities of the current connection.
     #[must_use]
-    pub fn is_ready(&self) -> bool {
-        lock_shared(&self.shared).ready
-    }
-
-    /// Whether the negotiated capabilities include AVC420 (H.264).
-    #[must_use]
-    pub fn supports_avc420(&self) -> bool {
-        lock_shared(&self.shared).supports_avc420
+    pub fn can_send_avc420(&self) -> bool {
+        let inner = lock_shared(&self.shared);
+        inner.server_handle.as_ref().is_some_and(|handle| {
+            let server = handle.lock().expect("GfxServerHandle mutex poisoned");
+            server.is_ready() && server.supports_avc420()
+        })
     }
 
     /// Whether the EGFX channel is backpressured.
@@ -243,14 +172,8 @@ impl EgfxController {
     /// the channel is not ready, backpressure is active, or the event
     /// sender is not configured.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn send_frame(
-        &self,
-        h264_data: &[u8],
-        width: u16,
-        height: u16,
-        timestamp_ms: u32,
-    ) -> bool {
-        let inner = lock_shared(&self.shared);
+    pub fn send_frame(&self, h264_data: &[u8], width: u16, height: u16, timestamp_ms: u32) -> bool {
+        let mut inner = lock_shared(&self.shared);
 
         let Some(ref event_tx) = inner.event_tx else {
             tracing::warn!("EGFX: cannot send frame, event sender not configured");
@@ -267,20 +190,32 @@ impl EgfxController {
             return false;
         }
 
-        let Some(surface_id) = inner.surface_id else {
+        let Some(server_handle) = inner.server_handle.clone() else {
             return false;
         };
-
-        let Some(ref server_handle) = inner.server_handle else {
-            return false;
-        };
-
-        let mut server = server_handle.lock().expect("GfxServerHandle mutex poisoned");
-
-        if server.should_backpressure() {
-            tracing::trace!("EGFX: backpressure active, dropping frame");
+        let mut server = server_handle
+            .lock()
+            .expect("GfxServerHandle mutex poisoned");
+        if !server.is_ready() || !server.supports_avc420() || server.should_backpressure() {
             return false;
         }
+
+        // Send ResetGraphics, CreateSurface and MapSurface with the first frame,
+        // after the bridge has returned its capability confirmation.
+        let surface_id = match inner.surface_id {
+            Some(id) => id,
+            None => {
+                let Some(id) = server.create_surface(width, height) else {
+                    return false;
+                };
+                if !server.map_surface_to_output(id, 0, 0) {
+                    return false;
+                }
+                inner.surface_id = Some(id);
+                tracing::info!(id, width, height, "EGFX: created surface for first frame");
+                id
+            }
+        };
 
         let region = Avc420Region::full_frame(width, height, EGFX_QP);
         let regions = [region];
@@ -297,8 +232,8 @@ impl EgfxController {
 
         let messages = dvc_to_svc_messages(server.drain_output());
 
+        pending.fetch_add(1, Ordering::Relaxed);
         drop(server);
-        drop(inner);
 
         tracing::trace!(frame_id, "EGFX: sending H.264 frame");
 
@@ -312,7 +247,6 @@ impl EgfxController {
             return false;
         }
 
-        pending.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -323,29 +257,20 @@ impl EgfxController {
     pub fn resize(&self, width: u16, height: u16) {
         let mut inner = lock_shared(&self.shared);
 
-        let Some(ref event_tx) = inner.event_tx else {
-            inner.width = width;
-            inner.height = height;
+        let Some(event_tx) = inner.event_tx.clone() else {
             return;
         };
-        let event_tx = event_tx.clone();
-
-        if !inner.ready {
-            inner.width = width;
-            inner.height = height;
-            return;
-        }
-
-        inner.width = width;
-        inner.height = height;
-        inner.needs_keyframe = true;
-
         let Some(server_handle) = inner.server_handle.clone() else {
             return;
         };
-
-        let mut server = server_handle.lock().expect("GfxServerHandle mutex poisoned");
-
+        let mut server = server_handle
+            .lock()
+            .expect("GfxServerHandle mutex poisoned");
+        if !server.is_ready() || !server.supports_avc420() {
+            return;
+        }
+        inner.needs_keyframe = true;
+        inner.surface_id = None;
         server.resize(width, height);
 
         if let Some(surface_id) = server.create_surface(width, height) {
@@ -359,7 +284,6 @@ impl EgfxController {
         let messages = dvc_to_svc_messages(server.drain_output());
 
         drop(server);
-        drop(inner);
 
         let _ = event_tx.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
             messages,
@@ -380,19 +304,26 @@ pub struct CosmicGfxFactory {
 impl GfxServerFactory for CosmicGfxFactory {
     fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(CosmicGfxHandler {
-            shared: Arc::clone(&self.shared),
+            pending_frames: Arc::new(AtomicU32::new(0)),
         })
     }
 
     fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
-        let handler = self.build_gfx_handler();
+        let pending_frames = Arc::new(AtomicU32::new(0));
+        let handler = Box::new(CosmicGfxHandler {
+            pending_frames: Arc::clone(&pending_frames),
+        });
         let server = GraphicsPipelineServer::new(handler);
         let handle: GfxServerHandle = Arc::new(Mutex::new(server));
         let bridge = GfxDvcBridge::new(Arc::clone(&handle));
 
-        // Store the handle so the controller can access it.
+        // Attach the handle and reset state together. Display::updates() is
+        // invoked later and must not drop this newly attached handle.
         let mut inner = lock_shared(&self.shared);
         inner.server_handle = Some(Arc::clone(&handle));
+        inner.surface_id = None;
+        inner.needs_keyframe = true;
+        inner.pending_frames = pending_frames;
 
         Some((bridge, handle))
     }
@@ -416,14 +347,10 @@ impl ServerEventSender for CosmicGfxFactory {
 ///
 /// The factory creates a fresh `GfxDvcBridge` + `GraphicsPipelineServer` for
 /// each RDP connection via [`GfxServerFactory::build_server_with_handle()`].
-pub fn create_egfx(width: u16, height: u16) -> (CosmicGfxFactory, EgfxController) {
+pub fn create_egfx() -> (CosmicGfxFactory, EgfxController) {
     let shared: SharedEgfx = Arc::new(Mutex::new(EgfxInner {
         server_handle: None,
-        ready: false,
         surface_id: None,
-        supports_avc420: false,
-        width,
-        height,
         event_tx: None,
         needs_keyframe: false,
         pending_frames: Arc::new(AtomicU32::new(0)),
@@ -442,10 +369,69 @@ pub fn create_egfx(width: u16, height: u16) -> (CosmicGfxFactory, EgfxController
 mod tests {
     use super::*;
 
+    use ironrdp_dvc::DvcProcessor;
+    use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, GfxPdu};
+
+    fn negotiate(bridge: &mut GfxDvcBridge, cap: CapabilitySet) {
+        bridge.start(1).unwrap();
+        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu(vec![cap]));
+        let confirm = bridge.process(1, &encode_vec(&pdu).unwrap()).unwrap();
+        assert!(!confirm.is_empty());
+    }
+
     #[test]
     fn create_egfx_returns_factory_and_controller() {
-        let (_factory, controller) = create_egfx(1920, 1080);
-        assert!(!controller.is_ready());
-        assert!(!controller.supports_avc420());
+        let (_factory, controller) = create_egfx();
+        assert!(!controller.can_send_avc420());
+    }
+
+    #[test]
+    fn negotiate_and_send_without_reentering_the_bridge_lock() {
+        let (mut factory, controller) = create_egfx();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        factory.set_sender(tx);
+        let (mut bridge, handle) = factory.build_server_with_handle().unwrap();
+        let (done, signal) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            negotiate(
+                &mut bridge,
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED,
+                },
+            );
+            done.send(bridge).unwrap();
+        });
+        let mut bridge = signal
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(controller.can_send_avc420());
+        assert_eq!(handle.lock().unwrap().surface_ids().count(), 0);
+        assert!(controller.send_frame(&[0, 0, 1, 0x65], 640, 480, 0));
+        assert_eq!(handle.lock().unwrap().surface_ids().count(), 1);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::Egfx(_))));
+        bridge.close(1);
+        assert!(!controller.can_send_avc420());
+    }
+
+    #[test]
+    fn new_connection_drops_old_surface_and_respects_non_avc_clients() {
+        let (factory, controller) = create_egfx();
+        let (mut old, _) = factory.build_server_with_handle().unwrap();
+        negotiate(
+            &mut old,
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED,
+            },
+        );
+        assert!(controller.can_send_avc420());
+        let (mut next, _) = factory.build_server_with_handle().unwrap();
+        assert!(!controller.can_send_avc420());
+        negotiate(
+            &mut next,
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::empty(),
+            },
+        );
+        assert!(!controller.can_send_avc420());
     }
 }

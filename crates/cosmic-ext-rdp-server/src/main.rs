@@ -109,8 +109,7 @@ async fn main() -> Result<()> {
 
         let result = if cfg.static_display {
             tracing::info!("Using static display with EGFX color test pattern");
-            let (egfx_factory, egfx_controller) =
-                egfx::create_egfx(1920, 1080);
+            let (egfx_factory, egfx_controller) = egfx::create_egfx();
             let rdp_server = server::build_server(
                 cfg.bind, &tls_ctx, auth.as_ref(), None, None,
                 Some(Box::new(egfx_factory)),
@@ -255,8 +254,7 @@ async fn run_live(
     let mut live_display = server::LiveDisplay::new(event_rx, &desktop_info, config::encoding(cfg));
 
     // Create EGFX components for H.264 delivery via DVC.
-    let (egfx_factory, egfx_controller) =
-        egfx::create_egfx(desktop_info.width, desktop_info.height);
+    let (egfx_factory, egfx_controller) = egfx::create_egfx();
     live_display.set_egfx(egfx_controller);
 
     let input_handler = match rdp_input::EiInput::new().await {
@@ -395,7 +393,7 @@ async fn static_egfx_task(
     // Wait for EGFX to become ready (client must negotiate AVC420).
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        if controller.is_ready() && controller.supports_avc420() {
+        if controller.can_send_avc420() {
             break;
         }
     }
