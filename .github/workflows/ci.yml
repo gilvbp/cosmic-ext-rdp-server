@@ -1,0 +1,50 @@
+name: Linux
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  rdp:
+    name: RDP, H.264 and D-Bus
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config cmake \
+            libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            libwayland-dev libxkbcommon-dev libssl-dev libfontconfig-dev libudev-dev \
+            libdbus-1-dev libpam0g-dev libglib2.0-bin dbus-daemon desktop-file-utils
+          rustup toolchain install stable --profile minimal --no-self-update
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: rdp-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked --workspace
+      - run: cargo test --locked --workspace
+      - run: target/debug/cosmic-ext-rdp-server --check-encoder software
+      - run: timeout 45s scripts/test-session.sh
