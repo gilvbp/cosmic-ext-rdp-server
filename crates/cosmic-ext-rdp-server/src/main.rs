@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long, short)]
     config: Option<PathBuf>,
 
-    /// Use a static blue screen instead of live capture (for testing).
+    /// Send a synthetic test image without live capture, audio or clipboard.
     #[arg(long)]
     static_display: bool,
 
@@ -112,7 +112,7 @@ async fn main() -> Result<()> {
             let (egfx_factory, egfx_controller) =
                 egfx::create_egfx(1920, 1080);
             let rdp_server = server::build_server(
-                cfg.bind, &tls_ctx, auth.as_ref(), make_cliprdr(), make_sound(),
+                cfg.bind, &tls_ctx, auth.as_ref(), None, None,
                 Some(Box::new(egfx_factory)),
             );
             // Spawn background H.264 encoding task that sends a color test
@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
             pattern.abort();
             result
         } else {
-            run_live_or_fallback(
+            run_live(
                 &cfg, &tls_ctx, auth.as_ref(), &make_cliprdr, &make_sound, &mut dbus_cmd_rx,
             )
             .await
@@ -219,8 +219,8 @@ enum ShutdownReason {
     Stop,
 }
 
-/// Try live capture, fall back to static blue screen on failure.
-async fn run_live_or_fallback(
+/// Only start sharing after the ScreenCast portal has granted access.
+async fn run_live(
     cfg: &config::ServerConfig,
     tls_ctx: &tls::TlsContext,
     auth: Option<&server::AuthCredentials>,
@@ -229,7 +229,7 @@ async fn run_live_or_fallback(
     dbus_cmd_rx: &mut tokio::sync::mpsc::Receiver<rdp_dbus::server::DaemonCommand>,
 ) -> Result<ShutdownReason> {
     let restore_token = load_restore_token();
-    match rdp_capture::start_capture(
+    let (capture_handle, event_rx, desktop_info) = rdp_capture::start_capture(
         restore_token.as_deref(),
         cfg.capture.channel_capacity,
         cfg.capture.swap_colors,
@@ -237,66 +237,54 @@ async fn run_live_or_fallback(
         cfg.capture.fps,
     )
     .await
-    {
-        Ok((capture_handle, event_rx, desktop_info)) => {
-            // Persist the restore token so subsequent service restarts can
-            // skip the ScreenCast portal dialog.
-            if let Some(ref token) = desktop_info.restore_token {
-                save_restore_token(token);
-            }
+    .context("Screen capture failed or was cancelled. RDP sharing stopped")?;
 
-            tracing::info!(
-                width = desktop_info.width,
-                height = desktop_info.height,
-                node_id = desktop_info.node_id,
-                "Live screen capture active"
-            );
+    // Persist the restore token so subsequent service restarts can
+    // skip the ScreenCast portal dialog.
+    if let Some(ref token) = desktop_info.restore_token {
+        save_restore_token(token);
+    }
 
-            let mut live_display = server::LiveDisplay::new(event_rx, &desktop_info, config::encoding(cfg));
+    tracing::info!(
+        width = desktop_info.width,
+        height = desktop_info.height,
+        node_id = desktop_info.node_id,
+        "Live screen capture active"
+    );
 
-            // Create EGFX components for H.264 delivery via DVC.
-            let (egfx_factory, egfx_controller) =
-                egfx::create_egfx(desktop_info.width, desktop_info.height);
-            live_display.set_egfx(egfx_controller);
+    let mut live_display = server::LiveDisplay::new(event_rx, &desktop_info, config::encoding(cfg));
 
-            let input_handler = match rdp_input::EiInput::new().await {
-                Ok(ei_input) => {
-                    tracing::info!("Input connected through EIS (libei)");
-                    server::LiveInputHandler::new(
-                        ei_input,
-                        desktop_info.x_offset,
-                        desktop_info.y_offset,
-                    )
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to initialize input injection: {e}");
-                    tracing::warn!("Input events will be logged but not injected");
-                    let rdp_server = server::build_view_only_server(
-                        cfg.bind, tls_ctx, auth, live_display, make_cliprdr(), make_sound(),
-                    );
-                    let _capture = capture_handle;
-                    return run_with_shutdown(rdp_server, dbus_cmd_rx).await;
-                }
-            };
+    // Create EGFX components for H.264 delivery via DVC.
+    let (egfx_factory, egfx_controller) =
+        egfx::create_egfx(desktop_info.width, desktop_info.height);
+    live_display.set_egfx(egfx_controller);
 
-            let rdp_server = server::build_live_server(
-                cfg.bind, tls_ctx, auth, live_display, input_handler,
-                make_cliprdr(), make_sound(), Some(Box::new(egfx_factory)),
-            );
-            let _capture = capture_handle;
-            run_with_shutdown(rdp_server, dbus_cmd_rx).await
+    let input_handler = match rdp_input::EiInput::new().await {
+        Ok(ei_input) => {
+            tracing::info!("Input connected through EIS (libei)");
+            server::LiveInputHandler::new(
+                ei_input,
+                desktop_info.x_offset,
+                desktop_info.y_offset,
+            )
         }
         Err(e) => {
-            tracing::warn!("Failed to start screen capture: {e:#}");
-            tracing::info!("Falling back to static blue screen display");
-            let (egfx_factory, _egfx_controller) =
-                egfx::create_egfx(1920, 1080);
-            let rdp_server =
-                server::build_server(cfg.bind, tls_ctx, auth, make_cliprdr(), make_sound(),
-                    Some(Box::new(egfx_factory)));
-            run_with_shutdown(rdp_server, dbus_cmd_rx).await
+            tracing::warn!("Failed to initialize input injection: {e}");
+            tracing::warn!("View-only mode, clipboard sharing disabled");
+            let rdp_server = server::build_view_only_server(
+                cfg.bind, tls_ctx, auth, live_display, make_sound(), Box::new(egfx_factory),
+            );
+            let _capture = capture_handle;
+            return run_with_shutdown(rdp_server, dbus_cmd_rx).await;
         }
-    }
+    };
+
+    let rdp_server = server::build_live_server(
+        cfg.bind, tls_ctx, auth, live_display, input_handler,
+        make_cliprdr(), make_sound(), Some(Box::new(egfx_factory)),
+    );
+    let _capture = capture_handle;
+    run_with_shutdown(rdp_server, dbus_cmd_rx).await
 }
 
 /// Run the RDP server with graceful shutdown on `SIGINT` / `SIGTERM` or

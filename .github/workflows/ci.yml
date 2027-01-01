@@ -35,7 +35,8 @@ jobs:
             libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             libwayland-dev libxkbcommon-dev libssl-dev libfontconfig-dev libudev-dev \
-            libdbus-1-dev libpam0g-dev libglib2.0-bin dbus-daemon desktop-file-utils
+            libdbus-1-dev libpam0g-dev libglib2.0-bin dbus-daemon desktop-file-utils \
+            freerdp3-x11 xvfb xauth python3-pil
           rustup toolchain install stable --profile minimal --no-self-update
       - uses: actions/cache@v5
         with:
@@ -44,7 +45,39 @@ jobs:
             ~/.cargo/git
             target/debug
           key: rdp-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check scripts and desktop launcher
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+          desktop-file-validate data/io.github.olafkfreund.CosmicExtRdpSettings.desktop
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
       - run: target/debug/cosmic-ext-rdp-server --check-encoder software
-      - run: timeout 45s scripts/test-session.sh
+      - name: Verify NLA, FreeRDP color output, D-Bus reload and stop on loopback
+        run: timeout 60s scripts/test-session.sh
+        env:
+          TEST_FREERDP: '1'
+
+  settings:
+    name: COSMIC Settings companion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config cmake \
+            libdav1d-dev libinput-dev libudev-dev libwayland-dev libxkbcommon-dev \
+            libssl-dev libfontconfig-dev libdbus-1-dev libasound2-dev libpulse-dev gettext
+          rustup toolchain install stable --profile minimal --no-self-update
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/settings/debug
+          key: settings-${{ runner.os }}-${{ hashFiles('integration/cosmic-settings/revision') }}
+      - name: Build the patched application and verify the new command and translations
+        run: scripts/build-settings.sh

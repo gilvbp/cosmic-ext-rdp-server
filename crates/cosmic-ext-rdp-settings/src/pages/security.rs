@@ -1,6 +1,6 @@
+use cosmic::Element;
 use cosmic::iced::Length;
 use cosmic::widget::{self, settings};
-use cosmic::Element;
 
 use crate::fl;
 use crate::message::Message;
@@ -42,8 +42,7 @@ pub fn view<'a>(
                 .title(fl!("security-nla"))
                 .add(settings::item(
                     fl!("security-nla-enable"),
-                    widget::toggler(nla_enable)
-                        .on_toggle(Message::NlaEnable),
+                    widget::toggler(nla_enable).on_toggle(Message::NlaEnable),
                 )),
         );
 
@@ -67,7 +66,10 @@ pub fn view<'a>(
                     widget::text_input("", nla_domain)
                         .on_input(Message::NlaDomain)
                         .width(Length::Fixed(250.0)),
-                )),
+                ))
+                .add(settings::item_row(vec![
+                    widget::text::caption(fl!("security-storage")).into(),
+                ])),
         );
     }
 

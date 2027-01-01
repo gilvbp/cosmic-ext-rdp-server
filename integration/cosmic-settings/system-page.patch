@@ -1,0 +1,105 @@
+diff --git a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
+index 6853bce..3221170 100644
+--- a/cosmic-settings/src/app.rs
++++ b/cosmic-settings/src/app.rs
+@@ -135,6 +135,7 @@ impl SettingsApp {
+             #[cfg(feature = "page-sound")]
+             PageCommands::Sound => self.pages.page_id::<sound::Page>(),
+             PageCommands::StartupApps => self.pages.page_id::<applications::startup_apps::Page>(),
++            PageCommands::RemoteDesktop => self.pages.page_id::<system::remote_desktop::Page>(),
+             PageCommands::System => self.pages.page_id::<system::Page>(),
+             PageCommands::Time => self.pages.page_id::<time::Page>(),
+             #[cfg(feature = "page-input")]
+@@ -678,6 +679,11 @@ impl cosmic::Application for SettingsApp {
+                     }
+                 }
+ 
++                crate::pages::Message::RemoteDesktop(message) => {
++                    if let Some(page) = self.pages.page_mut::<system::remote_desktop::Page>() {
++                        return page.update(message).map(|message| Message::PageMessage(message).into());
++                    }
++                }
+                 crate::pages::Message::External { .. } => {
+                     todo!("external plugins not supported yet");
+                 }
+diff --git a/cosmic-settings/src/main.rs b/cosmic-settings/src/main.rs
+index 48ce7a6..e0906a8 100644
+--- a/cosmic-settings/src/main.rs
++++ b/cosmic-settings/src/main.rs
+@@ -149,6 +149,8 @@ pub enum PageCommands {
+     Sound,
+     /// Startup applications settings page
+     StartupApps,
++    /// Remote Desktop settings for the current session
++    RemoteDesktop,
+     /// System & Accounts settings page
+     System,
+     /// Time & Language settings page
+diff --git a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
+index 0df7d58..6333bf6 100644
+--- a/cosmic-settings/src/pages/mod.rs
++++ b/cosmic-settings/src/pages/mod.rs
+@@ -37,6 +37,7 @@ pub enum Message {
+     AccessibilityShortcuts(input::keyboard::shortcuts::ShortcutMessage),
+     #[cfg(feature = "page-about")]
+     About(system::about::Message),
++    RemoteDesktop(system::remote_desktop::Message),
+     Appearance(desktop::appearance::Message),
+     AppearanceTheme(desktop::appearance::Message),
+     AppearancePreview(Option<cosmic::theme::Theme>),
+diff --git a/cosmic-settings/src/pages/system/mod.rs b/cosmic-settings/src/pages/system/mod.rs
+index 1a80dd8..2780462 100644
+--- a/cosmic-settings/src/pages/system/mod.rs
++++ b/cosmic-settings/src/pages/system/mod.rs
+@@ -10,6 +10,8 @@ pub mod os_updates;
+ #[cfg(feature = "page-users")]
+ pub mod users;
+ 
++pub mod remote_desktop;
++
+ use cosmic_settings_page as page;
+ 
+ #[derive(Default)]
+@@ -46,6 +48,10 @@ impl page::AutoBind<crate::pages::Message> for Page {
+             }
+         }
+ 
++        if remote_desktop::editor().is_some() {
++            page = page.sub_page::<remote_desktop::Page>();
++        }
++
+         #[cfg(feature = "page-about")]
+         {
+             page = page.sub_page::<about::Page>();
+diff --git a/i18n/en/cosmic_settings.ftl b/i18n/en/cosmic_settings.ftl
+index 415fa02..7420a3c 100644
+--- a/i18n/en/cosmic_settings.ftl
++++ b/i18n/en/cosmic_settings.ftl
+@@ -1186,3 +1186,11 @@ system-and-app-updates = System & application updates
+     .schedule = Automatic update schedule
+     .automatic-toggle = Enable automatic updates
+     .notifications-toggle = Update notifications
++
++rdp-title = Remote Desktop
++rdp-description = Share this session over RDP. Choose a screen and allow remote control when prompted.
++rdp-share = Share the current desktop
++rdp-preferences = Network, authentication and video
++rdp-configure = Configure RDP
++rdp-service-error = Check the service with journalctl --user -u cosmic-ext-rdp-server.
++rdp-editor-error = Could not open the RDP settings app.
+diff --git a/i18n/pt-BR/cosmic_settings.ftl b/i18n/pt-BR/cosmic_settings.ftl
+index 4e9650c..5c55d7e 100644
+--- a/i18n/pt-BR/cosmic_settings.ftl
++++ b/i18n/pt-BR/cosmic_settings.ftl
+@@ -1043,3 +1043,11 @@ legacy-app-input-emulation = Emulação de entrada em aplicativos X11
+     .session = Esta sessão
+     .session-desc = Estas definições permanecem válidas até você encerrar a sessão. O aplicativo solicitará permissão novamente na próxima vez.
+     .remember = Lembrar
++
++rdp-title = Área de trabalho remota
++rdp-description = Compartilhe esta sessão por RDP. Escolha a tela e autorize o controle remoto quando solicitado.
++rdp-share = Compartilhar a sessão atual
++rdp-preferences = Rede, autenticação e vídeo
++rdp-configure = Configurar RDP
++rdp-service-error = Confira o serviço com journalctl --user -u cosmic-ext-rdp-server.
++rdp-editor-error = Não foi possível abrir as configurações do RDP.

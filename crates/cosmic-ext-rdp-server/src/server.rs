@@ -25,17 +25,13 @@ const DEFAULT_HEIGHT: u16 = 1080;
 // Blue screen color in BGRA format (B=0xCC, G=0x44, R=0x11, A=0xFF)
 const BLUE_BGRA: [u8; 4] = [0xCC, 0x44, 0x11, 0xFF];
 
-/// Input handler that logs events but takes no action.
+/// Ignore input in view-only and diagnostic sessions.
 pub struct StaticInputHandler;
 
 impl RdpServerInputHandler for StaticInputHandler {
-    fn keyboard(&mut self, event: KeyboardEvent) {
-        tracing::debug!(?event, "Keyboard event received");
-    }
+    fn keyboard(&mut self, _event: KeyboardEvent) {}
 
-    fn mouse(&mut self, event: MouseEvent) {
-        tracing::trace!(?event, "Mouse event received");
-    }
+    fn mouse(&mut self, _event: MouseEvent) {}
 }
 
 // --------------- Live Input (Phase 3 input injection) ---------------
@@ -717,7 +713,7 @@ macro_rules! with_security {
     };
 }
 
-/// Build an RDP server with the static blue screen display (fallback).
+/// Build an RDP server with a synthetic display for explicit tests.
 pub fn build_server(
     bind_addr: std::net::SocketAddr,
     tls: &TlsContext,
@@ -774,16 +770,17 @@ pub fn build_view_only_server(
     tls: &TlsContext,
     auth: Option<&AuthCredentials>,
     display: LiveDisplay,
-    cliprdr: Option<Box<dyn CliprdrServerFactory>>,
     sound: Option<Box<dyn SoundServerFactory>>,
+    gfx_factory: Box<dyn GfxServerFactory>,
 ) -> RdpServer {
     let builder = RdpServer::builder().with_addr(bind_addr);
     let builder = with_security!(builder, tls, auth);
     let mut server = builder
         .with_input_handler(StaticInputHandler)
         .with_display_handler(display)
-        .with_cliprdr_factory(cliprdr)
+        .with_cliprdr_factory(None)
         .with_sound_factory(sound)
+        .with_gfx_factory(Some(gfx_factory))
         .build();
     apply_credentials(&mut server, auth);
     server

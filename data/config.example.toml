@@ -6,7 +6,7 @@
 # All values shown below are the defaults. Uncomment and modify as needed.
 
 # Network address and port to listen on.
-# bind = "0.0.0.0:3389"
+# bind = "127.0.0.1:3389"
 
 # Path to a PEM-encoded TLS certificate.
 # If not set, a self-signed certificate is generated on each start.
@@ -16,11 +16,11 @@
 # Required if cert_path is set.
 # key_path = "/etc/cosmic-ext-rdp-server/key.pem"
 
-# Use a static blue screen instead of live capture (for testing).
+# Use a test image without capture, audio or clipboard.
 # static_display = false
 
 # --- Authentication ---
-# When enabled, clients must authenticate via NLA/CredSSP before
+# Required for all non-loopback addresses. Clients authenticate via NLA/CredSSP before
 # seeing the desktop.
 [auth]
 # enable = false
@@ -42,9 +42,11 @@
 # the primary monitor is captured.
 # multi_monitor = false
 
+# Swap the red and blue channels when the portal reports the wrong pixel order.
+# swap_colors = true
+
 # --- Video Encoding ---
-# Note: H.264/EGFX delivery is prepared but blocked on upstream
-# ironrdp-server support. These settings will apply once EGFX lands.
+# AVC420 over EGFX is available when negotiated with the RDP client.
 [encode]
 # Preferred encoder: "vaapi", "nvenc", "software", or "auto".
 # "auto" tries hardware encoders first, then falls back to software.

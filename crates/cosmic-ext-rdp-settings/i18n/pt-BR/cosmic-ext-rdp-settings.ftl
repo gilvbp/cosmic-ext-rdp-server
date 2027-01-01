@@ -1,0 +1,59 @@
+app-title = Configurações do servidor RDP
+nav-general = Geral
+nav-security = Segurança
+nav-display = Vídeo
+nav-features = Recursos
+
+general-server-toggle = Ativar servidor RDP
+general-bind-address = Endereço de escuta
+general-port = Porta
+general-static-display = Usar imagem de teste
+general-status = Estado do servidor
+general-status-running = Em execução
+general-status-stopped = Parado
+general-listening = Escutando em
+general-apply = Aplicar
+general-reset = Desfazer alterações
+general-start-hint = Aplique as alterações antes de iniciar. O botão usa as configurações salvas para esta sessão.
+
+security-tls = Certificado TLS
+security-cert-path = Caminho do certificado (PEM)
+security-key-path = Caminho da chave privada (PEM)
+security-self-signed = Deixe os dois campos vazios para gerar um certificado autoassinado.
+security-nla = Autenticação NLA
+security-nla-enable = Exigir autenticação em nível de rede
+security-username = Usuário
+security-password = Senha
+security-domain = Domínio (opcional)
+security-storage = Use uma senha exclusiva para RDP. Ela fica em texto simples no seu arquivo privado de configuração.
+
+display-fps = Quadros por segundo
+display-buffer = Capacidade do buffer
+display-multi-monitor = Capturar vários monitores
+display-swap-colors = Inverter canais vermelho e azul
+display-encoder = Codificador de vídeo
+display-encoder-auto = Automático
+display-encoder-vaapi = VA-API
+display-encoder-nvenc = NVENC
+display-encoder-software = Software
+display-preset = Perfil do x264
+display-bitrate = Taxa de bits (Mbps)
+
+features-clipboard = Área de transferência
+features-clipboard-enable = Compartilhar a área de transferência com o cliente
+features-audio = Áudio
+features-audio-enable = Enviar o áudio da sessão para o cliente
+features-sample-rate = Taxa de amostragem
+features-channels = Canais
+features-channels-mono = Mono
+features-channels-stereo = Estéreo
+
+invalid-address = Informe um endereço IPv4 ou IPv6 válido.
+invalid-port = Informe uma porta de 1 a 65535.
+invalid-fps = Informe uma taxa de 1 a 240 quadros por segundo.
+invalid-buffer = Informe uma capacidade de 1 a 64 quadros.
+invalid-bitrate = Informe uma taxa de 0,1 a 100 Mbps.
+require-nla = Ative a NLA em Segurança para aceitar conexões de outros computadores.
+require-credentials = Informe o usuário e a senha do RDP em Segurança.
+service-error = Confira o serviço RDP com journalctl --user -u cosmic-ext-rdp-server.
+reload-error = Configurações salvas. O servidor não conseguiu recarregá-las. Reinicie o serviço.

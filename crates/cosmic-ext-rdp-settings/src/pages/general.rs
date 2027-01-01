@@ -1,6 +1,6 @@
+use cosmic::Element;
 use cosmic::iced::Length;
 use cosmic::widget::{self, settings};
-use cosmic::Element;
 
 use crate::fl;
 use crate::message::Message;
@@ -11,6 +11,7 @@ pub fn view<'a>(
     port: &'a str,
     static_display: bool,
     server_running: bool,
+    service_pending: bool,
     bound_address: &'a str,
 ) -> Element<'a, Message> {
     let status_label = if server_running {
@@ -19,27 +20,27 @@ pub fn view<'a>(
         fl!("general-status-stopped")
     };
 
-    let mut content = widget::column()
-        .spacing(16)
-        .width(Length::Fill)
-        .push(
-            settings::section()
-                .title(fl!("general-status"))
-                .add(settings::item(
-                    fl!("general-server-toggle"),
-                    widget::toggler(server_running)
-                        .on_toggle(Message::ToggleServer),
-                ))
-                .add(settings::item_row(vec![
-                    widget::text::body(format!("{}: {status_label}", fl!("general-status"))).into(),
-                ])),
-        );
+    let mut content = widget::column().spacing(16).width(Length::Fill).push(
+        settings::section()
+            .title(fl!("general-status"))
+            .add(settings::item(
+                fl!("general-server-toggle"),
+                widget::toggler(server_running)
+                    .on_toggle_maybe((!service_pending).then_some(Message::ToggleServer)),
+            ))
+            .add(settings::item_row(vec![
+                widget::text::caption(fl!("general-start-hint")).into(),
+            ]))
+            .add(settings::item_row(vec![
+                widget::text::body(format!("{}: {status_label}", fl!("general-status"))).into(),
+            ])),
+    );
 
     let mut network_section = settings::section()
         .title(fl!("general-bind-address"))
         .add(settings::item(
             fl!("general-bind-address"),
-            widget::text_input("0.0.0.0", bind_address)
+            widget::text_input("127.0.0.1", bind_address)
                 .on_input(Message::BindAddress)
                 .width(Length::Fixed(200.0)),
         ))
@@ -51,14 +52,12 @@ pub fn view<'a>(
         ))
         .add(settings::item(
             fl!("general-static-display"),
-            widget::toggler(static_display)
-                .on_toggle(Message::StaticDisplay),
+            widget::toggler(static_display).on_toggle(Message::StaticDisplay),
         ));
 
     if !bound_address.is_empty() {
         network_section = network_section.add(settings::item_row(vec![
-            widget::text::body(format!("{}: {bound_address}", fl!("general-listening")))
-                .into(),
+            widget::text::body(format!("{}: {bound_address}", fl!("general-listening"))).into(),
         ]));
     }
 

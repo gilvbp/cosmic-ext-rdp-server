@@ -38,7 +38,7 @@ display-encoder-auto = Auto
 display-encoder-vaapi = VAAPI
 display-encoder-nvenc = NVENC
 display-encoder-software = Software
-display-preset = Encoding Preset
+display-preset = x264 preset
 display-bitrate = Bitrate (Mbps)
 
 # Features page
@@ -50,3 +50,16 @@ features-sample-rate = Sample Rate
 features-channels = Channels
 features-channels-mono = Mono
 features-channels-stereo = Stereo
+
+general-start-hint = Apply changes before starting. The switch uses the saved settings for this session.
+display-swap-colors = Swap red and blue channels
+security-storage = Use a separate RDP password. It is stored in plain text in your private configuration file.
+invalid-address = Enter a valid IPv4 or IPv6 address.
+invalid-port = Enter a port from 1 to 65535.
+invalid-fps = Enter a frame rate from 1 to 240.
+invalid-buffer = Enter a buffer capacity from 1 to 64.
+invalid-bitrate = Enter a bitrate from 0.1 to 100 Mbps.
+require-nla = Enable NLA in Security before sharing beyond localhost.
+require-credentials = Enter an RDP username and password in Security.
+service-error = Check the RDP service with journalctl --user -u cosmic-ext-rdp-server.
+reload-error = Configuration saved. The server could not reload it. Restart the service.

@@ -1,6 +1,6 @@
+use cosmic::Element;
 use cosmic::iced::Length;
 use cosmic::widget::{self, settings};
-use cosmic::Element;
 
 use crate::fl;
 use crate::message::Message;
@@ -14,12 +14,12 @@ pub fn view<'a>(
     fps: &'a str,
     buffer_capacity: &'a str,
     multi_monitor: bool,
+    swap_colors: bool,
     encoder_idx: usize,
     preset: &'a str,
     bitrate_mbps: &'a str,
     encoder_labels: &'a [String],
 ) -> Element<'a, Message> {
-
     let content = widget::column()
         .spacing(16)
         .width(Length::Fill)
@@ -40,8 +40,11 @@ pub fn view<'a>(
                 ))
                 .add(settings::item(
                     fl!("display-multi-monitor"),
-                    widget::toggler(multi_monitor)
-                        .on_toggle(Message::MultiMonitor),
+                    widget::toggler(multi_monitor).on_toggle(Message::MultiMonitor),
+                ))
+                .add(settings::item(
+                    fl!("display-swap-colors"),
+                    widget::toggler(swap_colors).on_toggle(Message::SwapColors),
                 )),
         )
         .push(
@@ -49,11 +52,7 @@ pub fn view<'a>(
                 .title(fl!("display-encoder"))
                 .add(settings::item(
                     fl!("display-encoder"),
-                    widget::dropdown(
-                        encoder_labels,
-                        Some(encoder_idx),
-                        Message::Encoder,
-                    ),
+                    widget::dropdown(encoder_labels, Some(encoder_idx), Message::Encoder),
                 ))
                 .add(settings::item(
                     fl!("display-preset"),

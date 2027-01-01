@@ -21,6 +21,7 @@ pub struct App {
 
     // -- Server status (from D-Bus) --
     server_running: bool,
+    service_pending: bool,
     bound_address: String,
 
     // -- General settings --
@@ -40,6 +41,7 @@ pub struct App {
     fps: String,
     buffer_capacity: String,
     multi_monitor: bool,
+    swap_colors: bool,
     encoder_idx: usize,
     preset: String,
     bitrate_mbps: String,
@@ -83,6 +85,7 @@ impl App {
         self.fps = cfg.capture.fps.to_string();
         self.buffer_capacity = cfg.capture.channel_capacity.to_string();
         self.multi_monitor = cfg.capture.multi_monitor;
+        self.swap_colors = cfg.capture.swap_colors;
 
         self.encoder_idx = display::ENCODER_OPTIONS
             .iter()
@@ -103,47 +106,40 @@ impl App {
             .unwrap_or(1);
     }
 
-    /// Validate the current UI inputs. Returns an error message if invalid.
-    fn validate(&self) -> Option<String> {
-        if let Err(_e) = self.port.parse::<u16>() {
-            return Some("Port must be a number between 1 and 65535".to_string());
-        }
-        if let Err(_e) = self.fps.parse::<u32>() {
-            return Some("FPS must be a positive number".to_string());
-        }
-        if let Ok(fps) = self.fps.parse::<u32>()
-            && (fps == 0 || fps > 240)
-        {
-            return Some("FPS must be between 1 and 240".to_string());
-        }
-        if let Err(_e) = self.bitrate_mbps.parse::<f64>() {
-            return Some("Bitrate must be a number (Mbps)".to_string());
-        }
-        if let Ok(mbps) = self.bitrate_mbps.parse::<f64>()
-            && (mbps <= 0.0 || mbps > 100.0)
-        {
-            return Some("Bitrate must be between 0.1 and 100 Mbps".to_string());
-        }
-        if let Err(_e) = self.buffer_capacity.parse::<usize>() {
-            return Some("Buffer capacity must be a positive number".to_string());
-        }
-        // Validate bind address can form a valid socket address.
-        if format!("{}:{}", self.bind_address, self.port)
-            .parse::<SocketAddr>()
-            .is_err()
-        {
-            return Some("Invalid bind address or port".to_string());
-        }
-        None
-    }
-
-    /// Build a [`ServerConfig`] from the current UI state.
-    fn build_config(&self) -> rdp_dbus::config::ServerConfig {
+    fn build_config(&self) -> Result<rdp_dbus::config::ServerConfig, String> {
         use std::path::PathBuf;
 
-        let bind: SocketAddr = format!("{}:{}", self.bind_address, self.port)
+        let ip = self
+            .bind_address
+            .trim()
             .parse()
-            .unwrap_or_else(|_| "0.0.0.0:3389".parse().expect("valid fallback"));
+            .map_err(|_| fl!("invalid-address"))?;
+        let port = self
+            .port
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| fl!("invalid-port"))?;
+        let bind = SocketAddr::new(ip, port.get());
+        let fps = self.fps.parse().map_err(|_| fl!("invalid-fps"))?;
+        let channel_capacity = self
+            .buffer_capacity
+            .parse()
+            .map_err(|_| fl!("invalid-buffer"))?;
+        let mbps = self
+            .bitrate_mbps
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .map_err(|_| fl!("invalid-bitrate"))?;
+        if !(0.1..=100.0).contains(&mbps) {
+            return Err(fl!("invalid-bitrate"));
+        }
+        if !bind.ip().is_loopback() && !self.nla_enable {
+            return Err(fl!("require-nla"));
+        }
+        if self.nla_enable && (self.nla_username.trim().is_empty() || self.nla_password.is_empty())
+        {
+            return Err(fl!("require-credentials"));
+        }
 
         let cert_path = if self.cert_path.is_empty() {
             None
@@ -168,11 +164,7 @@ impl App {
             .to_string();
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let bitrate = self
-            .bitrate_mbps
-            .parse::<f64>()
-            .map(|mbps| (mbps * 1_000_000.0) as u32)
-            .unwrap_or(10_000_000);
+        let bitrate = (mbps * 1_000_000.0).round() as u32;
 
         let sample_rate = features::SAMPLE_RATE_OPTIONS
             .get(self.sample_rate_idx)
@@ -183,7 +175,7 @@ impl App {
             .copied()
             .unwrap_or(2);
 
-        rdp_dbus::config::ServerConfig {
+        let config = rdp_dbus::config::ServerConfig {
             bind,
             cert_path,
             key_path,
@@ -195,10 +187,10 @@ impl App {
                 domain,
             },
             capture: rdp_dbus::config::CaptureConfig {
-                fps: self.fps.parse().unwrap_or(30),
-                channel_capacity: self.buffer_capacity.parse().unwrap_or(4),
+                fps,
+                channel_capacity,
                 multi_monitor: self.multi_monitor,
-                swap_colors: true,
+                swap_colors: self.swap_colors,
             },
             encode: rdp_dbus::config::EncodeConfig {
                 encoder,
@@ -213,7 +205,9 @@ impl App {
                 sample_rate,
                 channels,
             },
-        }
+        };
+        config.validate().map_err(|e| e.to_string())?;
+        Ok(config)
     }
 }
 
@@ -257,8 +251,9 @@ impl Application for App {
             current_page: Page::General,
             nav,
             server_running: false,
+            service_pending: false,
             bound_address: String::new(),
-            bind_address: "0.0.0.0".to_string(),
+            bind_address: "127.0.0.1".to_string(),
             port: "3389".to_string(),
             static_display: false,
             cert_path: String::new(),
@@ -270,6 +265,7 @@ impl Application for App {
             fps: "30".to_string(),
             buffer_capacity: "4".to_string(),
             multi_monitor: false,
+            swap_colors: true,
             encoder_idx: 0,
             preset: "ultrafast".to_string(),
             bitrate_mbps: "10.0".to_string(),
@@ -285,7 +281,10 @@ impl Application for App {
             ],
             sample_rate_labels: vec!["44100 Hz".to_string(), "48000 Hz".to_string()],
             error_message: None,
-            channel_labels: vec![fl!("features-channels-mono"), fl!("features-channels-stereo")],
+            channel_labels: vec![
+                fl!("features-channels-mono"),
+                fl!("features-channels-stereo"),
+            ],
         };
 
         let task = cosmic::task::future(async {
@@ -312,6 +311,7 @@ impl Application for App {
                 &self.port,
                 self.static_display,
                 self.server_running,
+                self.service_pending,
                 &self.bound_address,
             ),
             Page::Security => crate::pages::security::view(
@@ -326,6 +326,7 @@ impl Application for App {
                 &self.fps,
                 &self.buffer_capacity,
                 self.multi_monitor,
+                self.swap_colors,
                 self.encoder_idx,
                 &self.preset,
                 &self.bitrate_mbps,
@@ -347,7 +348,7 @@ impl Application for App {
             layout = layout.push(widget::text::body(err.clone()));
         }
 
-        widget::container(layout)
+        widget::container(widget::scrollable(layout))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(24)
@@ -373,6 +374,7 @@ impl Application for App {
             Message::Fps(v) => self.fps = v,
             Message::BufferCapacity(v) => self.buffer_capacity = v,
             Message::MultiMonitor(v) => self.multi_monitor = v,
+            Message::SwapColors(v) => self.swap_colors = v,
             Message::Encoder(idx) => self.encoder_idx = idx,
             Message::Preset(v) => self.preset = v,
             Message::Bitrate(v) => self.bitrate_mbps = v,
@@ -385,18 +387,22 @@ impl Application for App {
 
             // Apply: validate, save config + D-Bus reload
             Message::Apply => {
-                if let Some(err) = self.validate() {
-                    self.error_message = Some(err);
-                    return cosmic::task::none();
-                }
+                let cfg = match self.build_config() {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        self.error_message = Some(err);
+                        return cosmic::task::none();
+                    }
+                };
                 self.error_message = None;
-                let cfg = self.build_config();
+                let running = self.server_running;
                 return cosmic::task::future(async move {
                     if let Err(e) = config::save(&cfg) {
                         return Message::Error(e.to_string());
                     }
-                    if let Err(e) = dbus_reload().await {
+                    if running && let Err(e) = dbus_reload().await {
                         tracing::warn!("D-Bus reload failed: {e}");
+                        return Message::Error(fl!("reload-error"));
                     }
                     Message::ConfigSaved
                 });
@@ -412,27 +418,23 @@ impl Application for App {
                 });
             }
 
-            // Toggle server via D-Bus
+            // Start the saved configuration in the current session only.
             Message::ToggleServer(enable) => {
-                if enable {
-                    self.error_message =
-                        Some("Start the server via: systemctl --user start cosmic-ext-rdp-server".to_string());
-                } else {
-                    self.error_message = None;
-                    return cosmic::task::future(async {
-                        match dbus_stop().await {
-                            Ok(()) => Message::StopSent,
-                            Err(e) => Message::Error(e.to_string()),
-                        }
-                    });
+                if self.service_pending {
+                    return cosmic::task::none();
                 }
+                self.service_pending = true;
+                self.error_message = None;
+                return cosmic::task::future(async move {
+                    match set_service_running(enable).await {
+                        Ok(()) => Message::ServiceChanged,
+                        Err(err) => Message::Error(err.to_string()),
+                    }
+                });
             }
 
             // D-Bus status update
-            Message::StatusUpdate {
-                running,
-                address,
-            } => {
+            Message::StatusUpdate { running, address } => {
                 self.server_running = running;
                 self.bound_address = address;
             }
@@ -444,13 +446,19 @@ impl Application for App {
             // Async results
             Message::ConfigLoaded(cfg) => {
                 self.apply_config(&cfg);
+                self.error_message = None;
+                return self.update(Message::PollStatus);
             }
             Message::ConfigSaved => {
                 tracing::info!("Configuration saved and reload sent");
                 self.error_message = None;
             }
-            Message::StopSent => {}
+            Message::ServiceChanged => {
+                self.service_pending = false;
+                return self.update(Message::PollStatus);
+            }
             Message::Error(e) => {
+                self.service_pending = false;
                 tracing::error!("Settings error: {e}");
                 self.error_message = Some(e);
             }
@@ -459,10 +467,7 @@ impl Application for App {
             Message::PollStatus => {
                 return cosmic::task::future(async {
                     match dbus_poll_status().await {
-                        Ok((running, address)) => Message::StatusUpdate {
-                            running,
-                            address,
-                        },
+                        Ok((running, address)) => Message::StatusUpdate { running, address },
                         Err(_) => Message::DbusUnavailable,
                     }
                 });
@@ -517,7 +522,7 @@ impl DbusProxy {
     async fn reload(&mut self) -> anyhow::Result<()> {
         match self.get().await {
             Ok(proxy) => {
-                proxy.reload().await?;
+                anyhow::ensure!(proxy.reload().await?, "Reload rejected");
                 Ok(())
             }
             Err(e) => {
@@ -531,7 +536,7 @@ impl DbusProxy {
     async fn stop(&mut self) -> anyhow::Result<()> {
         match self.get().await {
             Ok(proxy) => {
-                proxy.stop().await?;
+                anyhow::ensure!(proxy.stop().await?, "Stop rejected");
                 Ok(())
             }
             Err(e) => {
@@ -577,6 +582,28 @@ async fn dbus_reload() -> anyhow::Result<()> {
     shared_proxy().lock().await.reload().await
 }
 
-async fn dbus_stop() -> anyhow::Result<()> {
-    shared_proxy().lock().await.stop().await
+async fn set_service_running(enable: bool) -> anyhow::Result<()> {
+    use tokio::process::Command;
+    const UNIT: &str = "cosmic-ext-rdp-server.service";
+    if !enable {
+        // A manually launched daemon has no active unit. Keep D-Bus stop for it.
+        let managed = Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", UNIT])
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !managed {
+            return shared_proxy().lock().await.stop().await;
+        }
+    }
+    let action = if enable { "start" } else { "stop" };
+    let output = Command::new("systemctl")
+        .args(["--user", action, UNIT])
+        .output()
+        .await?;
+    if !output.status.success() {
+        tracing::warn!("systemctl: {}", String::from_utf8_lossy(&output.stderr));
+        anyhow::bail!("{}", fl!("service-error"));
+    }
+    Ok(())
 }

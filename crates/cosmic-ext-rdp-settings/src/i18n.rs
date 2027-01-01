@@ -1,6 +1,6 @@
 use i18n_embed::{
-    fluent::{fluent_language_loader, FluentLanguageLoader},
     DefaultLocalizer, LanguageLoader, Localizer,
+    fluent::{FluentLanguageLoader, fluent_language_loader},
 };
 use rust_embed::RustEmbed;
 use std::sync::LazyLock;
@@ -33,5 +33,31 @@ pub fn init() {
     let requested_languages = i18n_embed::DesktopLanguageRequester::requested_languages();
     if let Err(e) = localizer.select(&requested_languages) {
         tracing::warn!("Failed to select locale: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pt_br_loads_and_translates_every_setting() {
+        let loader: FluentLanguageLoader = fluent_language_loader!();
+        let language = "pt-BR".parse().unwrap();
+        loader.load_languages(&Localizations, &[language]).unwrap();
+        assert_eq!(loader.get("general-apply"), "Aplicar");
+        let english = include_str!("../i18n/en/cosmic-ext-rdp-settings.ftl");
+        let portuguese = include_str!("../i18n/pt-BR/cosmic-ext-rdp-settings.ftl");
+        for key in english
+            .lines()
+            .filter_map(|s| s.split_once(" = ").map(|(k, _)| k))
+        {
+            assert!(
+                portuguese
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{key} = "))),
+                "missing Brazilian Portuguese translation for {key}"
+            );
+        }
     }
 }

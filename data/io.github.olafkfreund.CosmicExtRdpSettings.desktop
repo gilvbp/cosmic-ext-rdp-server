@@ -1,9 +1,12 @@
 [Desktop Entry]
 Name=RDP Server Settings
+Name[pt_BR]=Configurações do servidor RDP
 Comment=Configure the RDP server for the COSMIC desktop
+Comment[pt_BR]=Configure a área de trabalho remota do COSMIC
 Exec=cosmic-ext-rdp-settings
 Icon=preferences-desktop-remote-desktop
 Terminal=false
 Type=Application
-Categories=Settings;System;
+Categories=Settings;
 Keywords=rdp;remote;desktop;settings;
+Keywords[pt_BR]=RDP;remoto;área de trabalho;configurações;

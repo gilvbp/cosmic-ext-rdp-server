@@ -271,6 +271,7 @@ impl ServerConfig {
     /// Apply the same constraints on launch, on reload and before saving from the GUI.
     pub fn validate(&self) -> Result<()> {
         use anyhow::ensure;
+        ensure!(self.bind.port() > 0, "Port must be between 1 and 65535");
         ensure!(self.bind.ip().is_loopback() || self.auth.enable,
             "Enable NLA before sharing beyond localhost");
         if self.auth.enable {
@@ -297,6 +298,13 @@ mod tests {
         let cfg = ServerConfig::default();
         assert!(cfg.bind.ip().is_loopback());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_port_is_rejected_before_announcing_an_address() {
+        let mut cfg = ServerConfig::default();
+        cfg.bind.set_port(0);
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

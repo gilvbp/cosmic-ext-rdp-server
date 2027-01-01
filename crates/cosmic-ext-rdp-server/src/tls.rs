@@ -117,7 +117,7 @@ fn make_acceptor(
     certs: &[CertificateDer<'static>],
     key: PrivateKeyDer<'static>,
 ) -> Result<TlsAcceptor> {
-    let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs.to_vec(), key)
@@ -126,9 +126,11 @@ fn make_acceptor(
     // Only enable TLS key logging in debug builds (for Wireshark analysis).
     // In release builds this is a security risk as it leaks session keys.
     #[cfg(debug_assertions)]
-    {
+    let server_config = {
+        let mut server_config = server_config;
         server_config.key_log = Arc::new(rustls::KeyLogFile::new());
-    }
+        server_config
+    };
 
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }

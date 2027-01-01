@@ -2,7 +2,7 @@
 #[derive(Debug, Clone)]
 pub enum Message {
     // -- General page --
-    /// Toggle the server on/off via D-Bus.
+    /// Start or stop the service in the current session.
     ToggleServer(bool),
     /// Bind address changed.
     BindAddress(String),
@@ -32,6 +32,7 @@ pub enum Message {
     BufferCapacity(String),
     /// Multi-monitor toggle.
     MultiMonitor(bool),
+    SwapColors(bool),
     /// Encoder selection changed.
     Encoder(usize),
     /// Encoding preset changed.
@@ -71,8 +72,8 @@ pub enum Message {
     ConfigSaved,
     /// An error occurred.
     Error(String),
-    /// D-Bus stop sent.
-    StopSent,
+    /// The service manager accepted a start or stop request.
+    ServiceChanged,
 
     /// Poll D-Bus status (fired by subscription timer).
     PollStatus,

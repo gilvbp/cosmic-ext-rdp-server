@@ -146,6 +146,8 @@ impl GraphicsPipelineHandler for CosmicGfxHandler {
         let inner = lock_shared(&self.shared);
         // Saturating subtract: counter may drift slightly if acks arrive for
         // frames sent before the last reset.
+        // Rust 1.90 does not have the new try_update name.
+        #[allow(deprecated)]
         inner.pending_frames.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             Some(n.saturating_sub(1))
         }).ok();
