@@ -33,6 +33,7 @@ impl PwStream {
         node_id: u32,
         channel_capacity: usize,
         swap_colors: bool,
+        fps: u32,
     ) -> Result<(Self, mpsc::Receiver<CaptureEvent>), PwError> {
         let (tx, rx) = mpsc::channel(channel_capacity);
         let running = Arc::new(AtomicBool::new(true));
@@ -42,7 +43,7 @@ impl PwStream {
             .name("pw-capture".into())
             .spawn(move || {
                 if let Err(e) =
-                    run_pipewire_loop(pipewire_fd, node_id, tx, running_clone, swap_colors)
+                    run_pipewire_loop(pipewire_fd, node_id, tx, running_clone, swap_colors, fps)
                 {
                     tracing::error!("PipeWire thread exited with error: {e}");
                 }
@@ -81,6 +82,7 @@ fn run_pipewire_loop(
     frame_tx: mpsc::Sender<CaptureEvent>,
     running: Arc<AtomicBool>,
     swap_colors: bool,
+    fps: u32,
 ) -> Result<(), PwError> {
     pw::init();
 
@@ -144,7 +146,7 @@ fn run_pipewire_loop(
     // Request BGRx/BGRA SHM format explicitly. Without format params,
     // PipeWire may negotiate DMA-BUF which yields black frames when
     // MAP_BUFFERS maps GPU memory that hasn't been synced to CPU.
-    let format_pod = build_video_format_pod();
+    let format_pod = build_video_format_pod(fps);
     let mut params = [Pod::from_bytes(&format_pod).expect("valid format pod")];
 
     stream
@@ -170,7 +172,7 @@ fn run_pipewire_loop(
 ///
 /// This tells `PipeWire` to prefer shared-memory buffers with CPU-readable
 /// pixel data instead of DMA-BUF handles that may yield black frames.
-fn build_video_format_pod() -> Vec<u8> {
+fn build_video_format_pod(fps: u32) -> Vec<u8> {
     let obj = pw::spa::pod::object!(
         pw::spa::utils::SpaTypes::ObjectParamFormat,
         pw::spa::param::ParamType::EnumFormat,
@@ -208,9 +210,9 @@ fn build_video_format_pod() -> Vec<u8> {
             Choice,
             Range,
             Fraction,
-            pw::spa::utils::Fraction { num: 30, denom: 1 },
+            pw::spa::utils::Fraction { num: fps, denom: 1 },
             pw::spa::utils::Fraction { num: 1, denom: 1 },
-            pw::spa::utils::Fraction { num: 120, denom: 1 }
+            pw::spa::utils::Fraction { num: fps, denom: 1 }
         ),
     );
 

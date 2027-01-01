@@ -30,6 +30,11 @@ impl RdpServerState {
         }
     }
 
+    /// Refresh the endpoint when the daemon reloads its configuration.
+    pub async fn set_address(&self, address: String) {
+        self.inner.write().await.bound_address = address;
+    }
+
     /// Update the server status.
     pub async fn set_status(&self, status: ServerStatus) {
         self.inner.write().await.status = status;

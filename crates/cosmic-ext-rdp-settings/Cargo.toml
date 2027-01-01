@@ -33,7 +33,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 # Localization
-i18n-embed = { version = "0.15", features = ["fluent-system", "desktop-requester"] }
-i18n-embed-fl = "0.9"
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10.1"
 rust-embed = "8"
 

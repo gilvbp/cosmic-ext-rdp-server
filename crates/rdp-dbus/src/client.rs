@@ -17,11 +17,11 @@ pub trait RdpServer {
     fn stop(&self) -> zbus::Result<bool>;
 
     /// Whether the server is currently running.
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     fn running(&self) -> zbus::Result<bool>;
 
     /// The address the server is bound to.
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     fn bound_address(&self) -> zbus::Result<String>;
 
     /// Emitted when the server status changes.

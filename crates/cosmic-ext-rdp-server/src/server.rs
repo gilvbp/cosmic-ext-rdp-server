@@ -295,8 +295,8 @@ pub struct LiveDisplay {
     /// EGFX controller for H.264 delivery and resize (optional).
     /// Retained across connections (cloned into `LiveDisplayUpdates`).
     egfx: Option<EgfxController>,
-    /// Preferred encoder type from config (`None` = auto-detect).
-    encoder_type: Option<rdp_encode::EncoderType>,
+    /// Per-session encoding parameters. Source dimensions are set on each new stream.
+    encoding: EncoderConfig,
 }
 
 impl LiveDisplay {
@@ -304,7 +304,7 @@ impl LiveDisplay {
     ///
     /// The caller must keep the [`rdp_capture::CaptureHandle`] alive for the
     /// duration of the display, otherwise frames will stop arriving.
-    pub fn new(event_rx: mpsc::Receiver<CaptureEvent>, info: &DesktopInfo) -> Self {
+    pub fn new(event_rx: mpsc::Receiver<CaptureEvent>, info: &DesktopInfo, encoding: EncoderConfig) -> Self {
         Self {
             width: info.width,
             height: info.height,
@@ -312,13 +312,8 @@ impl LiveDisplay {
                 event_rx: Some(event_rx),
             })),
             egfx: None,
-            encoder_type: None,
+            encoding,
         }
-    }
-
-    /// Set the preferred encoder type from config.
-    pub fn set_encoder_type(&mut self, encoder_type: Option<rdp_encode::EncoderType>) {
-        self.encoder_type = encoder_type;
     }
 
     /// Attach an EGFX controller for H.264 frame delivery.
@@ -368,7 +363,7 @@ impl RdpServerDisplay for LiveDisplay {
             encoder_height: 0,
             frame_timestamp_ms: 0,
             egfx_wait_frames: 0,
-            encoder_type: self.encoder_type,
+            encoding: self.encoding.clone(),
         }))
     }
 
@@ -447,8 +442,8 @@ struct LiveDisplayUpdates {
     /// After a timeout, fall back to bitmap delivery even if EGFX never
     /// negotiates (e.g. client connected with /gfx:off).
     egfx_wait_frames: u32,
-    /// Preferred encoder type from config (`None` = auto-detect).
-    encoder_type: Option<rdp_encode::EncoderType>,
+    /// Per-session encoding parameters. Source dimensions are set on each new stream.
+    encoding: EncoderConfig,
 }
 
 impl Drop for LiveDisplayUpdates {
@@ -488,7 +483,7 @@ impl RdpServerDisplayUpdates for LiveDisplayUpdates {
                         &mut self.encoder_height,
                         &mut self.frame_timestamp_ms,
                         &frame,
-                        self.encoder_type,
+                        &self.encoding,
                     ) {
                         continue;
                     }
@@ -524,7 +519,7 @@ impl RdpServerDisplayUpdates for LiveDisplayUpdates {
                         &mut self.encoder_height,
                         &mut self.frame_timestamp_ms,
                         &frame,
-                        self.encoder_type,
+                        &self.encoding,
                     ) {
                         continue;
                     }
@@ -556,7 +551,7 @@ fn try_send_egfx_frame(
     encoder_height: &mut u32,
     timestamp_ms: &mut u32,
     frame: &CapturedFrame,
-    preferred_encoder: Option<rdp_encode::EncoderType>,
+    encoding: &EncoderConfig,
 ) -> bool {
     let Some(egfx) = egfx else {
         return false;
@@ -587,8 +582,7 @@ fn try_send_egfx_frame(
         let config = EncoderConfig {
             width: frame.width,
             height: frame.height,
-            encoder_type: preferred_encoder,
-            ..EncoderConfig::default()
+            ..encoding.clone()
         };
         match GstEncoder::new(&config) {
             Ok(enc) => {
@@ -629,7 +623,7 @@ fn try_send_egfx_frame(
             let width = frame.width as u16;
             let height = frame.height as u16;
             let ts = *timestamp_ms;
-            *timestamp_ms = timestamp_ms.wrapping_add(33); // ~30 fps
+            *timestamp_ms = timestamp_ms.wrapping_add(1000 / encoding.framerate.max(1));
 
             egfx.send_frame(&h264_frame.data, width, height, ts)
         }

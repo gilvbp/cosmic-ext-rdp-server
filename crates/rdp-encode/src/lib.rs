@@ -29,6 +29,8 @@ pub struct EncoderConfig {
     pub framerate: u32,
     /// Encoder type to use. `None` means auto-detect best available.
     pub encoder_type: Option<EncoderType>,
+    /// x264 speed preset. Hardware encoders use their own low-latency modes.
+    pub software_preset: String,
     /// Enable low-latency mode (zerolatency tune, ultrafast preset).
     pub low_latency: bool,
     /// Keyframe interval in frames (GOP size).
@@ -43,6 +45,7 @@ impl Default for EncoderConfig {
             bitrate: 10_000_000, // 10 Mbps
             framerate: 30,
             encoder_type: None, // auto-detect
+            software_preset: "ultrafast".into(),
             low_latency: true,
             keyframe_interval: 30,
         }
@@ -65,6 +68,9 @@ pub struct EncodedFrame {
 /// Errors from the encoding pipeline.
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
+    #[error("invalid x264 speed preset '{0}'")]
+    InvalidPreset(String),
+
     /// `GStreamer` initialization failed.
     #[error("GStreamer initialization failed: {0}")]
     GstInit(String),

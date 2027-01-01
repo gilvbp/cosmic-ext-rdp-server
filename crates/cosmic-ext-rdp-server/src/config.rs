@@ -34,3 +34,35 @@ pub fn parse_encoder_type(cfg: &ServerConfig) -> Option<EncoderType> {
         }
     }
 }
+
+/// Share the same encoder settings between live capture and the diagnostic display.
+pub fn encoding(cfg: &ServerConfig) -> rdp_encode::EncoderConfig {
+    rdp_encode::EncoderConfig {
+        encoder_type: parse_encoder_type(cfg),
+        bitrate: cfg.encode.bitrate,
+        framerate: cfg.capture.fps,
+        keyframe_interval: cfg.capture.fps,
+        software_preset: cfg.encode.preset.clone(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_encoding_honors_user_settings() {
+        let mut cfg = ServerConfig::default();
+        cfg.capture.fps = 60;
+        cfg.encode.bitrate = 18_000_000;
+        cfg.encode.encoder = "nvenc".into();
+        cfg.encode.preset = "veryfast".into();
+        let video = encoding(&cfg);
+        assert_eq!(video.encoder_type, Some(EncoderType::Nvenc));
+        assert_eq!(video.framerate, 60);
+        assert_eq!(video.bitrate, 18_000_000);
+        assert_eq!(video.keyframe_interval, 60);
+        assert_eq!(video.software_preset, "veryfast");
+    }
+}

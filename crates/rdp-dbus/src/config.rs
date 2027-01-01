@@ -61,6 +61,7 @@ pub fn load(path: Option<&Path>) -> Result<ServerConfig> {
 ///
 /// Returns an error if the file cannot be written.
 pub fn save(config: &ServerConfig) -> Result<()> {
+    config.validate()?;
     let path = config_path();
 
     if let Some(parent) = path.parent() {
@@ -263,5 +264,65 @@ impl Default for EncodeConfig {
             preset: "ultrafast".to_string(),
             bitrate: 10_000_000,
         }
+    }
+}
+
+impl ServerConfig {
+    /// Apply the same constraints on launch, on reload and before saving from the GUI.
+    pub fn validate(&self) -> Result<()> {
+        use anyhow::ensure;
+        ensure!(self.bind.ip().is_loopback() || self.auth.enable,
+            "Enable NLA before sharing beyond localhost");
+        if self.auth.enable {
+            ensure!(!self.auth.username.trim().is_empty() && !self.auth.password.is_empty(),
+                "NLA requires a username and password");
+        }
+        ensure!(self.key_path.is_some() == self.cert_path.is_some(),
+            "Choose both certificate and private key or leave both blank");
+        ensure!((1..=240).contains(&self.capture.fps), "FPS must be between 1 and 240");
+        ensure!((1..=64).contains(&self.capture.channel_capacity),
+            "Buffer capacity must be between 1 and 64");
+        ensure!((100_000..=100_000_000).contains(&self.encode.bitrate),
+            "Bitrate must be between 0.1 and 100 Mbps");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_local_only() {
+        let cfg = ServerConfig::default();
+        assert!(cfg.bind.ip().is_loopback());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn public_bind_needs_complete_nla_credentials() {
+        for bind in ["0.0.0.0:3389", "[::]:3389"] {
+            let mut cfg = ServerConfig { bind: bind.parse().unwrap(), ..Default::default() };
+            assert!(cfg.validate().is_err());
+            cfg.auth.enable = true;
+            assert!(cfg.validate().is_err());
+            cfg.auth.username = "test".into();
+            assert!(cfg.validate().is_err());
+            cfg.auth.password = "example".into();
+            assert!(cfg.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn invalid_video_settings_are_rejected_before_capture() {
+        let mut cfg = ServerConfig::default();
+        cfg.capture.fps = 0;
+        assert!(cfg.validate().is_err());
+        cfg.capture.fps = 60;
+        cfg.capture.channel_capacity = 0;
+        assert!(cfg.validate().is_err());
+        cfg.capture.channel_capacity = 4;
+        cfg.encode.bitrate = 0;
+        assert!(cfg.validate().is_err());
     }
 }

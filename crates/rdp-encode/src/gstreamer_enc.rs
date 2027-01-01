@@ -1,6 +1,6 @@
 //! `GStreamer` H.264 encoding pipeline.
 //!
-//! Pipeline: `appsrc ! videoconvert ! capsfilter(I420,BT.709-full) ! encoder ! h264parse ! appsink`
+//! Pipeline: `appsrc ! videoconvert ! capsfilter(4:2:0,BT.709-full) ! encoder ! h264parse ! appsink`
 //!
 //! Supports hardware-accelerated encoding via VAAPI (Intel/AMD) and
 //! NVENC (NVIDIA), with automatic fallback to x264 software encoding.
@@ -24,6 +24,15 @@ pub enum EncoderType {
 }
 
 impl EncoderType {
+    // nvh264enc accepts semi-planar NV12 in system memory, not planar I420.
+    // Both formats carry 4:2:0 samples for EGFX/AVC420.
+    const fn raw_format(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NV12",
+            Self::Vaapi | Self::Software => "I420",
+        }
+    }
+
     /// `GStreamer` element factory name for this encoder.
     #[must_use]
     pub fn element_name(self) -> &'static str {
@@ -86,7 +95,7 @@ pub fn detect_best_encoder() -> EncoderType {
 /// H.264 encoder using a `GStreamer` pipeline.
 ///
 /// Creates and manages the pipeline:
-/// `appsrc ! videoconvert ! capsfilter(I420,BT.601 limited) ! encoder ! h264parse ! appsink`
+/// `appsrc ! videoconvert ! capsfilter(4:2:0,BT.709-full) ! encoder ! h264parse ! appsink`
 ///
 /// Push raw BGRx/BGRA frames via [`encode_frame`](GstEncoder::encode_frame)
 /// and receive H.264 NAL units in byte-stream format.
@@ -114,6 +123,9 @@ impl GstEncoder {
         gst::init().map_err(|e| EncodeError::GstInit(e.to_string()))?;
 
         let encoder_type = config.encoder_type.unwrap_or_else(detect_best_encoder);
+        if encoder_type == EncoderType::Software && !is_software_preset(&config.software_preset) {
+            return Err(EncodeError::InvalidPreset(config.software_preset.clone()));
+        }
         tracing::info!(%encoder_type, "Selected H.264 encoder");
 
         let (pipeline, appsrc, appsink) = build_pipeline(config, encoder_type)?;
@@ -246,6 +258,13 @@ impl GstEncoder {
 
     /// Try to pull an encoded frame from the appsink.
     fn pull_encoded_frame(&self) -> Result<Option<EncodedFrame>, EncodeError> {
+        // Surface asynchronous failures (e.g. a missing GPU session) to the caller.
+        if let Some(bus) = self.pipeline.bus()
+            && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+            && let gst::MessageView::Error(error) = msg.view()
+        {
+            return Err(EncodeError::StateChange(error.error().to_string()));
+        }
         // Non-blocking pull with 1ms timeout
         let Some(sample) = self
             .appsink
@@ -288,7 +307,7 @@ impl Drop for GstEncoder {
 
 /// Build the `GStreamer` encoding pipeline.
 ///
-/// `appsrc ! videoconvert ! capsfilter(I420,BT.709-full) ! encoder ! h264parse ! appsink`
+/// `appsrc ! videoconvert ! capsfilter(4:2:0,BT.709-full) ! encoder ! h264parse ! appsink`
 fn build_pipeline(
     config: &EncoderConfig,
     encoder_type: EncoderType,
@@ -339,18 +358,18 @@ fn build_pipeline(
     // videoconvert: RGB→YUV color space conversion.
     let videoconvert = make_element("videoconvert", "convert")?;
 
-    // Capsfilter: force I420 with full-range BT.709 colorimetry.
+    // Negotiate a supported 4:2:0 layout with full-range BT.709 colorimetry.
     //
     // FreeRDP's prim_YUV.c uses BT.709 full-range coefficients for
     // AVC420 H.264 decode (256*Y with no Y-16 offset, V→R=403/256=1.574,
     // U→B=475/256=1.856 — matching BT.709 exactly).
     // Both AppSrc and capsfilter use 1:3:5:1 so videoconvert performs a
-    // pure format change (BGRx→I420) with no range scaling.
+    // pure format change (BGRx to 4:2:0) with no range scaling.
     let capsfilter = make_element("capsfilter", "filter")?;
     capsfilter.set_property(
         "caps",
         gst::Caps::builder("video/x-raw")
-            .field("format", "I420")
+            .field("format", encoder_type.raw_format())
             .field("colorimetry", "1:3:5:1")
             .build(),
     );
@@ -373,7 +392,7 @@ fn build_pipeline(
         )
         .build();
 
-    // Pipeline: appsrc(BGRx) ! videoconvert ! capsfilter(I420 BT.709-full) ! encoder ! h264parse ! appsink
+    // Pipeline: appsrc(BGRx) ! videoconvert ! capsfilter(4:2:0 BT.709-full) ! encoder ! h264parse ! appsink
     pipeline
         .add_many([
             appsrc.upcast_ref(),
@@ -437,7 +456,13 @@ fn configure_encoder(encoder: &gst::Element, encoder_type: EncoderType, config: 
             let gop = config.keyframe_interval as i32;
             encoder.set_property("gop-size", gop);
             if config.low_latency {
-                encoder.set_property_from_str("preset", "low-latency-hp");
+                // Since GStreamer 1.24 the quality preset and tuning mode are separate.
+                if encoder.find_property("tune").is_some() {
+                    encoder.set_property_from_str("preset", "p3");
+                    encoder.set_property_from_str("tune", "low-latency");
+                } else {
+                    encoder.set_property_from_str("preset", "low-latency-hp");
+                }
                 encoder.set_property("zerolatency", true);
             }
         }
@@ -446,7 +471,7 @@ fn configure_encoder(encoder: &gst::Element, encoder_type: EncoderType, config: 
             encoder.set_property("key-int-max", config.keyframe_interval);
             if config.low_latency {
                 encoder.set_property_from_str("tune", "zerolatency");
-                encoder.set_property_from_str("speed-preset", "ultrafast");
+                encoder.set_property_from_str("speed-preset", &config.software_preset);
             }
             // Signal BT.709 full-range in H.264 SPS VUI to match the
             // actual encoding (full-range I420 with BT.709 matrix).
@@ -464,4 +489,28 @@ fn configure_encoder(encoder: &gst::Element, encoder_type: EncoderType, config: 
         low_latency = config.low_latency,
         "Encoder configured"
     );
+}
+
+/// Only pass documented x264 enum values to GObject (it panics on invalid nicknames).
+pub fn is_software_preset(value: &str) -> bool {
+    matches!(value, "ultrafast" | "superfast" | "veryfast" | "faster" | "fast"
+        | "medium" | "slow" | "slower" | "veryslow" | "placebo")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avc420_formats_match_the_encoder() {
+        assert_eq!(EncoderType::Nvenc.raw_format(), "NV12");
+        assert_eq!(EncoderType::Software.raw_format(), "I420");
+        assert_eq!(EncoderType::Vaapi.raw_format(), "I420");
+    }
+
+    #[test]
+    fn reject_unknown_presets_before_setting_gobject_properties() {
+        assert!(is_software_preset("veryfast"));
+        assert!(!is_software_preset("unknown"));
+    }
 }

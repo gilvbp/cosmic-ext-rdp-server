@@ -19,6 +19,10 @@ mod tls;
 #[derive(Parser, Debug)]
 #[command(name = "cosmic-ext-rdp-server", version, about)]
 struct Cli {
+    /// Encode a synthetic 1080p frame and exit without starting a server or portal session.
+    #[arg(long, value_name = "nvenc|vaapi|software")]
+    check_encoder: Option<rdp_encode::EncoderType>,
+
     /// Address to bind the RDP server to.
     #[arg(long)]
     addr: Option<String>,
@@ -60,6 +64,9 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(kind) = cli.check_encoder {
+        return check_encoder(kind);
+    }
     let mut cfg = load_and_merge_config(&cli)?;
 
     // Start D-Bus server for IPC with the settings UI.
@@ -68,17 +75,7 @@ async fn main() -> Result<()> {
         dbus::start_dbus_server(dbus_state.clone()).await?;
 
     loop {
-        // Security check: refuse to bind to non-localhost without authentication.
-        // Checked every loop iteration (including after config reload) to prevent
-        // auth bypass via D-Bus Reload with a modified config.
-        if !cfg.auth.enable && !is_localhost(cfg.bind.ip()) {
-            bail!(
-                "auth.enable must be true when binding to non-localhost address {}. \
-                 Set auth.enable=true with credentials, or bind to 127.0.0.1/::1 for local-only access.",
-                cfg.bind.ip()
-            );
-        }
-
+        dbus_state.set_address(cfg.bind.to_string()).await;
         let tls_ctx = setup_tls(&cfg)?;
         let auth = setup_auth(&cfg)?;
 
@@ -122,8 +119,10 @@ async fn main() -> Result<()> {
             // pattern (RGBW quadrants) via EGFX when the client negotiates
             // AVC420. This allows testing the full encode→decode color
             // pipeline without needing live screen capture.
-            tokio::spawn(static_egfx_task(egfx_controller, 1920, 1080));
-            run_with_shutdown(rdp_server, &mut dbus_cmd_rx).await
+            let pattern = tokio::spawn(static_egfx_task(egfx_controller, config::encoding(&cfg)));
+            let result = run_with_shutdown(rdp_server, &mut dbus_cmd_rx).await;
+            pattern.abort();
+            result
         } else {
             run_live_or_fallback(
                 &cfg, &tls_ctx, auth.as_ref(), &make_cliprdr, &make_sound, &mut dbus_cmd_rx,
@@ -155,9 +154,7 @@ fn load_and_merge_config(cli: &Cli) -> Result<config::ServerConfig> {
 
     if let Some(addr) = &cli.addr {
         let port = cli.port.unwrap_or(cfg.bind.port());
-        cfg.bind = format!("{addr}:{port}")
-            .parse()
-            .context("invalid bind address")?;
+        cfg.bind = std::net::SocketAddr::new(addr.parse().context("invalid bind address")?, port);
     } else if let Some(port) = cli.port {
         cfg.bind.set_port(port);
     }
@@ -181,6 +178,7 @@ fn load_and_merge_config(cli: &Cli) -> Result<config::ServerConfig> {
         _ => {}
     }
 
+    cfg.validate()?;
     Ok(cfg)
 }
 
@@ -236,6 +234,7 @@ async fn run_live_or_fallback(
         cfg.capture.channel_capacity,
         cfg.capture.swap_colors,
         cfg.capture.multi_monitor,
+        cfg.capture.fps,
     )
     .await
     {
@@ -253,8 +252,7 @@ async fn run_live_or_fallback(
                 "Live screen capture active"
             );
 
-            let mut live_display = server::LiveDisplay::new(event_rx, &desktop_info);
-            live_display.set_encoder_type(config::parse_encoder_type(cfg));
+            let mut live_display = server::LiveDisplay::new(event_rx, &desktop_info, config::encoding(cfg));
 
             // Create EGFX components for H.264 delivery via DVC.
             let (egfx_factory, egfx_controller) =
@@ -263,7 +261,7 @@ async fn run_live_or_fallback(
 
             let input_handler = match rdp_input::EiInput::new().await {
                 Ok(ei_input) => {
-                    tracing::info!("Input source auto-captured (libei via patched portal)");
+                    tracing::info!("Input connected through EIS (libei)");
                     server::LiveInputHandler::new(
                         ei_input,
                         desktop_info.x_offset,
@@ -340,21 +338,11 @@ async fn run_with_shutdown(
     }
 }
 
-/// Returns `true` if the address is a loopback address (`127.0.0.1`, `::1`).
-fn is_localhost(ip: std::net::IpAddr) -> bool {
-    ip.is_loopback()
-}
-
-/// Path to the `ScreenCast` portal restore token file.
-///
-/// Saved under `$XDG_RUNTIME_DIR/cosmic-ext-rdp-server/restore_token` so it
-/// persists across service restarts within the same login session but is
-/// cleared on logout.
+/// Reuse the screen selection for this user if the portal permits it.
 fn restore_token_path() -> Option<PathBuf> {
     // Use persistent config dir so the token survives reboots.
     // Delete ~/.config/cosmic-rdp/restore_token to re-prompt display selection.
-    let config_dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config"));
+    let config_dir = dirs::config_dir()?;
     Some(config_dir.join("cosmic-rdp").join("restore_token"))
 }
 
@@ -382,6 +370,27 @@ fn load_restore_token() -> Option<String> {
     }
 }
 
+/// Exercise our actual GStreamer pipeline. Never substitute a software encoder here.
+fn check_encoder(kind: rdp_encode::EncoderType) -> Result<()> {
+    let config = EncoderConfig { encoder_type: Some(kind), ..Default::default() };
+    let mut encoder = GstEncoder::new(&config)?;
+    let frame = create_color_test_pattern(1920, 1080);
+    for _ in 0..90 {
+        if let Some(output) = encoder.encode_frame(&frame)? {
+            let bytes = &output.data;
+            if !bytes.starts_with(&[0, 0, 1]) && !bytes.starts_with(&[0, 0, 0, 1]) {
+                bail!("expected H.264 Annex B output from {kind}");
+            }
+            if output.is_keyframe && bytes.len() > 4 {
+                tracing::info!(encoder = %kind, bytes = bytes.len(), "1080p H.264 keyframe OK");
+                return Ok(());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(33));
+    }
+    bail!("{kind} did not produce a 1080p H.264 keyframe")
+}
+
 /// Run a background H.264 encoding loop for static display testing.
 ///
 /// Generates a color test pattern (RGBW quadrants) and continuously
@@ -392,9 +401,9 @@ fn load_restore_token() -> Option<String> {
 /// switch to the RGBW test pattern once EGFX AVC420 negotiates (~1-2s).
 async fn static_egfx_task(
     controller: egfx::EgfxController,
-    width: u16,
-    height: u16,
+    config: EncoderConfig,
 ) {
+    let (width, height) = (1920u16, 1080u16);
     // Wait for EGFX to become ready (client must negotiate AVC420).
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -405,11 +414,6 @@ async fn static_egfx_task(
 
     tracing::info!(width, height, "Static EGFX: channel ready, starting H.264 test pattern");
 
-    let config = EncoderConfig {
-        width: u32::from(width),
-        height: u32::from(height),
-        ..EncoderConfig::default()
-    };
 
     let mut encoder = match GstEncoder::new(&config) {
         Ok(enc) => {

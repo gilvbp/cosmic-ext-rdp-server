@@ -73,6 +73,7 @@ pub async fn start_capture(
     channel_capacity: usize,
     swap_colors: bool,
     multi_monitor: bool,
+    fps: u32,
 ) -> Result<(CaptureHandle, mpsc::Receiver<CaptureEvent>, DesktopInfo), CaptureError> {
     let portal_session = start_screencast(restore_token, true, multi_monitor)
         .await
@@ -105,7 +106,7 @@ pub async fn start_capture(
         };
 
         let (pw_stream, frame_rx) =
-            PwStream::start(pipewire_fd, info.node_id, channel_capacity, swap_colors)
+            PwStream::start(pipewire_fd, info.node_id, channel_capacity, swap_colors, fps)
                 .map_err(CaptureError::PipeWire)?;
 
         tracing::info!(
@@ -163,7 +164,7 @@ pub async fn start_capture(
             .map_err(|e| CaptureError::Portal(PortalError::PipeWireRemote(e)))?;
 
         let (pw_stream, rx) =
-            PwStream::start(fd, stream.node_id, channel_capacity, swap_colors)
+            PwStream::start(fd, stream.node_id, channel_capacity, swap_colors, fps)
                 .map_err(CaptureError::PipeWire)?;
 
         tracing::info!(
